@@ -303,19 +303,81 @@ typedef uint2 lut_t;
 #define lut_codes(e) (e)
 #endif
 
+#if defined(SLM32) && defined(NPS) && defined(LUT_HB) && HB_BYTES == 4
+// two lookups (two GRFs of 16 SLM byte addresses) in one SIMD32 gather message
+inline uint2 slm_gather32(uint2 a) {
+    uint2 r;
+    __asm__ volatile("{\n"
+        ".decl AD v_type=G type=ud num_elts=32 align=GRF alias=<%1,0>\n"
+        ".decl RD v_type=G type=ud num_elts=32 align=GRF alias=<%0,0>\n"
+        "lsc_load.slm (M1_NM, 32) RD:d32 flat[AD]:a32\n"
+        "}\n" : "=rw"(r) : "rw"(a));
+    return r;
+}
+#endif
+
 inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *b0, int8 *b1) {
     uint d[16];
+#if defined(SLM32) && defined(NPS) && defined(LUT_HB) && HB_BYTES == 4
+    const uint lb = (uint)(size_t)lut;
+    uint o[8];
 #pragma unroll
     for (int g = 0; g < 8; ++g) {
+#ifdef LUT_T
+        const uint ms = (g ? bmp >> (4 * g - 2) : bmp << 2) & 0x3cu;
+        o[g] = lb + (ms | ((w << 6) & 0x3c0u));
+#else
+        const uint ms = (g >= 2 ? bmp >> (4 * g - 6) : bmp << (6 - 4 * g)) & 0x3c0u;
+        o[g] = lb + (ms | ((w << 2) & 0x3cu));
+#endif
+        w >>= popcount(ms);
+    }
+#pragma unroll
+    for (int g = 0; g < 8; g += 2) {
+        const uint2 r = slm_gather32((uint2)(o[g], o[g + 1]));
+        const uint2 e0 = lut_codes(r.x), e1 = lut_codes(r.y);
+        d[2 * g] = e0.x;
+        d[2 * g + 1] = e0.y;
+        d[2 * g + 2] = e1.x;
+        d[2 * g + 3] = e1.y;
+    }
+#else
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+#if defined(NPS) && defined(LUT_HB) && HB_BYTES == 4
+        // the presence nibble extracted straight into its LUT byte-offset field (popcount is shift-invariant)
+#ifdef LUT_T
+        const uint ms = (g ? bmp >> (4 * g - 2) : bmp << 2) & 0x3cu;
+        const uint off = ms | ((w << 6) & 0x3c0u);
+#else
+        const uint ms = (g >= 2 ? bmp >> (4 * g - 6) : bmp << (6 - 4 * g)) & 0x3c0u;
+        const uint off = ms | ((w << 2) & 0x3cu);
+#endif
+        const uint2 e = lut_codes(*(__local const uint *)((__local const uchar *)lut + off));
+        w >>= popcount(ms);
+#else
         const uint m4 = (bmp >> (4 * g)) & 15u;
         const uint2 e = lut_codes(lut[LUT_IDX(m4, w & 15u)]);
         w >>= popcount(m4);
+#endif
         d[2 * g] = e.x;
         d[2 * g + 1] = e.y;
     }
+#endif
     *b0 = as_int8((uint8)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
     *b1 = as_int8((uint8)(d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]));
 }
+
+#if defined(SGP) && defined(SIGN_IL)
+// one 64-bit base, the two other words at constant offsets (LSC immediate offsets, no per-word 64-bit math)
+inline uint3 gather_signs_p(const __global uint *signs, uint o, uint w) {
+    const __global uint *p = signs + (o + 16u * w);
+    return (uint3)(p[0], p[16], p[32]);
+}
+#define GATHER_SIGNS_G(o, w) gather_signs_p(signs, o, w)
+#else
+#define GATHER_SIGNS_G(o, w) GATHER_SIGNS(o, w)
+#endif
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
@@ -339,6 +401,9 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
     const uint off = n0 < N ? B[bw + n0 + lane] : 0u;
     uint rank = (LS > 1 && sgk > 0 && n0 < N) ? SR[(size_t)(sgk - 1) * N + n0 + lane] : 0u;
     const __global dt *Arow = A + (size_t)m0 * K;
+#if defined(SPTR) && defined(U2)
+    const __global dt *Sp = S + (size_t)(k_begin / GS) * N + n0;
+#endif
 
     float acc = 0.0f;
     if (n0 < N) {
@@ -349,7 +414,12 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
 #else
             intel_sub_group_2d_block_read_32b_2r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
 #endif
+#if defined(SPTR) && defined(U2)
+            const uint sc = intel_sub_group_block_read_us((const __global ushort *)Sp);
+            Sp += N;
+#else
             const uint sc = intel_sub_group_block_read_us((const __global ushort *)(S + (size_t)(k / GS) * N + n0));
+#endif
             // a(b, h) = A[k + 32 b + 16 h + lane]
 #ifdef A2D
             ushort ar[2 * NBLK];  // [h][b]
@@ -373,10 +443,10 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
             for (int b = 0; b < NBLK; ++b) r[b + 1] = r[b] + popcount(bm[b]);
             rank = r[NBLK];
             const uint w0 = r[0] >> 5;
-            const uint3 q0 = GATHER_SIGNS(off, w0);
+            const uint3 q0 = GATHER_SIGNS_G(off, w0);
 #ifdef U2
             const uint w2 = r[2] >> 5;
-            const uint3 q2 = GATHER_SIGNS(off, w2);
+            const uint3 q2 = GATHER_SIGNS_G(off, w2);
 #endif
 #ifdef PFD
             if (k + PFD * KSTEP < k_end)
