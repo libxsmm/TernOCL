@@ -345,6 +345,78 @@ inline int8 widen4(uint2 r0, uint2 r1) {
         "}\n" : "=rw"(b) : "rw"(r0), "rw"(r1));
     return b;
 }
+#if defined(PK) && defined(LB0) && !defined(LUT_T) && LRP == 0
+// Packed decode of one 32-row block: lane word 0 runs groups 0-3, word 1 groups 4-7 on the window advanced by
+// popcount(bmp & 0xffff), so each SIMD32 16-bit op serves two lookups. a_j = SLM offsets of groups j and j + 4.
+#define PK_M(SH, N) SH " (M1_NM, 32) M(0,0)<1> BW(0,0)<1;1,0> " N ":uw\n" \
+    "and (M1_NM, 32) M(0,0)<1> M(0,0)<1;1,0> 0x3c0:uw\n" \
+    "shl (M1_NM, 32) PS(0,0)<1> P(0,0)<1;1,0> 0x2:uw\n" \
+    "bfn.xec (M1_NM, 32) O(0,0)<1> PS(0,0)<1;1,0> M(0,0)<1;1,0> 0x3c:uw\n"
+#define PK_ADV "cbit (M1_NM, 32) C(0,0)<1> M(0,0)<1;1,0>\n" \
+    "shr (M1_NM, 32) P(0,0)<1> P(0,0)<1;1,0> C(0,0)<1;1,0>\n"
+#define PK_OUT(A) "mov (M1_NM, 16) " A "(0,0)<1> O(0,0)<2;1,0>\n" \
+    "mov (M1_NM, 16) " A "(1,0)<1> O(0,1)<2;1,0>\n"
+inline void pk_offsets(uint bmp, uint w, uint2 *a0, uint2 *a1, uint2 *a2, uint2 *a3) {
+    uint2 o0, o1, o2, o3;
+    __asm__("{\n"
+        ".decl BW v_type=G type=uw num_elts=32 align=GRF alias=<%4,0>\n"
+        ".decl WD v_type=G type=ud num_elts=16 align=GRF alias=<%5,0>\n"
+        ".decl WW v_type=G type=uw num_elts=32 align=GRF alias=<%5,0>\n"
+        ".decl CB v_type=G type=ud num_elts=32 align=GRF\n"
+        ".decl T v_type=G type=ud num_elts=16 align=GRF\n"
+        ".decl TW v_type=G type=uw num_elts=32 align=GRF alias=<T,0>\n"
+        ".decl P v_type=G type=uw num_elts=32 align=GRF\n"
+        ".decl M v_type=G type=uw num_elts=32 align=GRF\n"
+        ".decl C v_type=G type=ud num_elts=32 align=GRF\n"
+        ".decl PS v_type=G type=uw num_elts=32 align=GRF\n"
+        ".decl O v_type=G type=uw num_elts=32 align=GRF\n"
+        ".decl A0 v_type=G type=ud num_elts=32 align=GRF alias=<%0,0>\n"
+        ".decl A1 v_type=G type=ud num_elts=32 align=GRF alias=<%1,0>\n"
+        ".decl A2 v_type=G type=ud num_elts=32 align=GRF alias=<%2,0>\n"
+        ".decl A3 v_type=G type=ud num_elts=32 align=GRF alias=<%3,0>\n"
+        "cbit (M1_NM, 32) CB(0,0)<1> BW(0,0)<1;1,0>\n"
+        "shr (M1_NM, 16) T(0,0)<1> WD(0,0)<1;1,0> CB(0,0)<2;1,0>\n"
+        "mov (M1_NM, 16) P(0,0)<2> WW(0,0)<2;1,0>\n"
+        "mov (M1_NM, 16) P(0,1)<2> TW(0,0)<2;1,0>\n"
+        PK_M("shl", "0x6") PK_ADV PK_OUT("A0")
+        PK_M("shl", "0x2") PK_ADV PK_OUT("A1")
+        PK_M("shr", "0x2") PK_ADV PK_OUT("A2")
+        PK_M("shr", "0x6") PK_OUT("A3")
+        "}\n" : "=rw"(o0), "=rw"(o1), "=rw"(o2), "=rw"(o3) : "rw"(bmp), "rw"(w));
+    *a0 = o0; *a1 = o1; *a2 = o2; *a3 = o3;
+}
+#undef PK_M
+#undef PK_ADV
+#undef PK_OUT
+// r_j = (lookup j, lookup j + 4) -> b0 = lookups 0-3, b1 = lookups 4-7
+#define PK_W(D, DW, X, W, H, R0, R1) \
+    "and (M1_NM, 16) " D "(" R0 ",0)<1> " X "(" H ",0)<1;1,0> 0xff00ff00:ud\n" \
+    "shl (M1_NM, 32) " DW "(" R1 ",0)<1> " W "(" H ",0)<1;1,0> 0x8:uw\n"
+inline void pk_widen(uint2 r0, uint2 r1, uint2 r2, uint2 r3, int8 *b0, int8 *b1) {
+    int8 x, y;
+    __asm__("{\n"
+        ".decl X0 v_type=G type=ud num_elts=32 align=GRF alias=<%2,0>\n"
+        ".decl X1 v_type=G type=ud num_elts=32 align=GRF alias=<%3,0>\n"
+        ".decl X2 v_type=G type=ud num_elts=32 align=GRF alias=<%4,0>\n"
+        ".decl X3 v_type=G type=ud num_elts=32 align=GRF alias=<%5,0>\n"
+        ".decl W0 v_type=G type=uw num_elts=64 align=GRF alias=<%2,0>\n"
+        ".decl W1 v_type=G type=uw num_elts=64 align=GRF alias=<%3,0>\n"
+        ".decl W2 v_type=G type=uw num_elts=64 align=GRF alias=<%4,0>\n"
+        ".decl W3 v_type=G type=uw num_elts=64 align=GRF alias=<%5,0>\n"
+        ".decl XD v_type=G type=ud num_elts=128 align=GRF alias=<%0,0>\n"
+        ".decl XW v_type=G type=uw num_elts=256 align=GRF alias=<%0,0>\n"
+        ".decl YD v_type=G type=ud num_elts=128 align=GRF alias=<%1,0>\n"
+        ".decl YW v_type=G type=uw num_elts=256 align=GRF alias=<%1,0>\n"
+        PK_W("XD", "XW", "X0", "W0", "0", "0", "1") PK_W("XD", "XW", "X1", "W1", "0", "2", "3")
+        PK_W("XD", "XW", "X2", "W2", "0", "4", "5") PK_W("XD", "XW", "X3", "W3", "0", "6", "7")
+        PK_W("YD", "YW", "X0", "W0", "1", "0", "1") PK_W("YD", "YW", "X1", "W1", "1", "2", "3")
+        PK_W("YD", "YW", "X2", "W2", "1", "4", "5") PK_W("YD", "YW", "X3", "W3", "1", "6", "7")
+        "}\n" : "=rw"(x), "=rw"(y) : "rw"(r0), "rw"(r1), "rw"(r2), "rw"(r3));
+    *b0 = x;
+    *b1 = y;
+}
+#undef PK_W
+#endif
 #endif
 
 inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *b0, int8 *b1) {
@@ -354,6 +426,12 @@ inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *
     const uint lb = 0u;  // the LUT is the kernel's only SLM object (validated)
 #else
     const uint lb = (uint)(size_t)lut;
+#endif
+#if defined(PK) && defined(LB0) && !defined(LUT_T) && LRP == 0
+    uint2 a0, a1, a2, a3;
+    pk_offsets(bmp, w, &a0, &a1, &a2, &a3);
+    pk_widen(slm_gather32(a0), slm_gather32(a1), slm_gather32(a2), slm_gather32(a3), b0, b1);
+    return;
 #endif
 #if LRP == 5  // 32 copies: lookup g even reads copy lane, g odd copy lane + 16 (one SIMD32 message, 32 banks)
     const uint lb0 = lb + 4 * get_sub_group_local_id(), lb1 = lb0 + 64;
@@ -544,7 +622,13 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
                 unpack_block_gemv(lut, bm[b], sw, &b0, &b1);
 #ifdef PROBE_ALU
                 for (int i = 0; i < PROBE_ALU; ++i)
+#ifdef PROBE_W32
+                    __asm__ volatile("{\n.decl JW v_type=G type=uw num_elts=32 align=GRF alias=<%0,0>\n"
+                        ".decl SW v_type=G type=uw num_elts=32 align=GRF alias=<%1,0>\n"
+                        "add (M1_NM, 32) JW(0,0)<1> JW(0,0)<1;1,0> SW(0,0)<1;1,0>\n}\n" : "+rw"(junk) : "rw"(sw));
+#else
                     __asm__ volatile("add (M1, 16) %0(0,0)<1> %0(0,0)<1;1,0> %1(0,0)<1;1,0>\n" : "+rw"(junk) : "rw"(sw));
+#endif
 #endif
                 p = MAD(as_short(AE(b, 0)), b0, p);
                 p = MAD(as_short(AE(b, 1)), b1, p);
