@@ -208,6 +208,165 @@ inline uint scale_operand(uint sc, int ap) {
     return ap == AP_INT ? (sc | 0x8000u) * 0x10001u : ap == AP_VISA ? sc * 0x10001u : sc;
 }
 
+#if defined(LUT_HB) || defined(U2) || defined(A2D)
+// Experimental GEMV (fp16, post-scale, SGM = 1), the ideas of the whole-kernel vISA (PR #3):
+//   LUT_HB: 4-byte table entries holding the four fp16 high bytes (low bytes are 0 for 0/+-1),
+//           widened in registers -> half the SLM bytes per lookup;
+//   U2:     128 K rows per iteration, one scale per 128-row group, two 3-word sign gathers;
+//   A2D:    activations by a 2D block read of A viewed as a 32-wide fp16 surface.
+#if defined(BF16) || GEMV_AP != AP_POST || SGM != 1
+#error "LUT_HB / U2 / A2D: fp16 post-scale GEMV with SGM = 1 only"
+#endif
+#ifdef U2
+#define KSTEP 128
+#else
+#define KSTEP 64
+#endif
+#define NBLK (KSTEP / 32)
+#ifndef HB_WIDEN
+#define HB_WIDEN 2
+#endif
+
+#ifdef LUT_HB
+typedef uint lut_t;
+inline void build_lut_gemv(__local uint *lut) {
+    const int n = get_local_size(0);
+    for (int idx = get_local_id(0); idx < 256; idx += n) {
+        const uint m = (uint)idx >> 4, s = (uint)idx & 15u;
+        uint v = 0, r = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint p = (m >> i) & 1u;
+            const uint hb = p ? (((s >> r) & 1u) ? (DT_ONE | 0x8000u) >> 8 : DT_ONE >> 8) : 0u;
+#if HB_WIDEN == 0 || HB_WIDEN == 1
+            v |= hb << (8 * i);
+#else
+            v |= hb << (i == 0 ? 8 : i == 1 ? 24 : i == 2 ? 0 : 16);  // codes 0,1 in bytes 1,3; codes 2,3 in bytes 0,2
+#endif
+            r += p;
+        }
+        lut[LUT_IDX(m, s)] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+inline uint2 lut_codes(uint e) {
+#if HB_WIDEN == 1
+    const uchar4 c = as_uchar4(e);
+    return as_uint2((uchar8)(0, c.x, 0, c.y, 0, c.z, 0, c.w));
+#elif HB_WIDEN == 0
+    return (uint2)(((e & 0xffu) << 8) | ((e & 0xff00u) << 16), ((e >> 8) & 0xff00u) | (e & 0xff000000u));
+#else
+    return (uint2)(e & 0xff00ff00u, (e << 8) & 0xff00ff00u);
+#endif
+}
+#else
+typedef uint2 lut_t;
+#define build_lut_gemv(l) build_lut(l, AP_POST)
+#define lut_codes(e) (e)
+#endif
+
+inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *b0, int8 *b1) {
+    uint d[16];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint m4 = (bmp >> (4 * g)) & 15u;
+        const uint2 e = lut_codes(lut[LUT_IDX(m4, w & 15u)]);
+        w >>= popcount(m4);
+        d[2 * g] = e.x;
+        d[2 * g + 1] = e.y;
+    }
+    *b0 = as_int8((uint8)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
+    *b1 = as_int8((uint8)(d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]));
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
+__kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *B,
+        const __global dt *S, const __global uint *SR, __global ct *C, EPI_ARGS,
+        int M, int N, int K) {
+    __local lut_t lut[256];
+    build_lut_gemv(lut);
+
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const int sgn = sg % NSG_N;
+    const int sgk = sg / NSG_N;
+    const int n0 = (get_group_id(0) * NSG_N + sgn) * 16;
+    const int m0 = get_group_id(1);
+    const int kslice = K / LS;
+    const int k_begin = sgk * kslice, k_end = k_begin + kslice;
+
+    const size_t bw = (size_t)(K / 32) * N;
+    const __global uint *signs = B + bw + N;
+    const uint off = n0 < N ? B[bw + n0 + lane] : 0u;
+    uint rank = (LS > 1 && sgk > 0 && n0 < N) ? SR[(size_t)(sgk - 1) * N + n0 + lane] : 0u;
+    const __global dt *Arow = A + (size_t)m0 * K;
+
+    float acc = 0.0f;
+    if (n0 < N) {
+        for (int k = k_begin; k < k_end; k += KSTEP) {
+            uint bm[NBLK];
+#ifdef U2
+            intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
+#else
+            intel_sub_group_2d_block_read_32b_2r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
+#endif
+            const uint sc = intel_sub_group_block_read_us((const __global ushort *)(S + (size_t)(k / GS) * N + n0));
+            // a(b, h) = A[k + 32 b + 16 h + lane]
+#ifdef A2D
+            ushort ar[2 * NBLK];  // [h][b]
+#ifdef U2
+            intel_sub_group_2d_block_read_16b_4r16x2c((__global void *)Arow, 64, K / 32, 64, (int2)(0, k / 32), ar);
+#else
+            intel_sub_group_2d_block_read_16b_2r16x2c((__global void *)Arow, 64, K / 32, 64, (int2)(0, k / 32), ar);
+#endif
+#define AE(b, h) ar[(h) * NBLK + (b)]
+#else
+#ifdef U2
+            const ushort8 ar = intel_sub_group_block_read_us8((const __global ushort *)(Arow + k));
+#else
+            const ushort4 ar = intel_sub_group_block_read_us4((const __global ushort *)(Arow + k));
+#endif
+#define AE(b, h) ar[2 * (b) + (h)]
+#endif
+            uint r[NBLK + 1];
+            r[0] = rank;
+#pragma unroll
+            for (int b = 0; b < NBLK; ++b) r[b + 1] = r[b] + popcount(bm[b]);
+            rank = r[NBLK];
+            const uint w0 = r[0] >> 5;
+            const uint3 q0 = GATHER_SIGNS(off, w0);
+#ifdef U2
+            const uint w2 = r[2] >> 5;
+            const uint3 q2 = GATHER_SIGNS(off, w2);
+#endif
+#ifdef PFD
+            if (k + PFD * KSTEP < k_end)
+#ifdef U2
+                intel_sub_group_2d_block_prefetch_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4,
+                        (int2)(n0, (k + PFD * KSTEP) / 32));
+#else
+                intel_sub_group_2d_block_prefetch_32b_2r16x1c((__global void *)B, N * 4, K / 32, N * 4,
+                        (int2)(n0, (k + PFD * KSTEP) / 32));
+#endif
+#endif
+            float p = 0.0f;
+#pragma unroll
+            for (int b = 0; b < NBLK; ++b) {
+                int8 b0, b1;
+#ifdef U2
+                const uint sw = b < 2 ? sign_window(q0, w0, r[b]) : sign_window(q2, w2, r[b]);
+#else
+                const uint sw = sign_window(q0, w0, r[b]);
+#endif
+                unpack_block_gemv(lut, bm[b], sw, &b0, &b1);
+                p = MAD(as_short(AE(b, 0)), b0, p);
+                p = MAD(as_short(AE(b, 1)), b1, p);
+            }
+#undef AE
+            acc = p * TOF((ushort)sc) + acc;
+        }
+    }
+#else
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
 __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *B,
@@ -276,6 +435,7 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
             acc = GEMV_AP == AP_POST ? p * TOF((ushort)sc) + acc : p;
         }
     }
+#endif
 
 #if LS > 1
     __local float red[(LS - 1) * NSG_N * SGM * 16];
