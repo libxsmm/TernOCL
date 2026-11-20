@@ -267,10 +267,15 @@ inline uint2 lut_codes(uint e) {
 #elif defined(LUT_HB)
 #define CODE_SCALE 1.0f
 typedef uint lut_t;
+#ifndef LRP
+#define LRP 0
+#endif
+#define REP (1 << LRP)
+// LRP > 0: REP lane-private copies of every entry (entry e, copy c at dword e * REP + c) -> conflict-free SLM gathers
 inline void build_lut_gemv(__local uint *lut) {
     const int n = get_local_size(0);
-    for (int idx = get_local_id(0); idx < 256; idx += n) {
-        const uint m = (uint)idx >> 4, s = (uint)idx & 15u;
+    for (int idx = get_local_id(0); idx < 256 * REP; idx += n) {
+        const uint m = ((uint)idx >> LRP) >> 4, s = ((uint)idx >> LRP) & 15u;
         uint v = 0, r = 0;
         for (int i = 0; i < 4; ++i) {
             const uint p = (m >> i) & 1u;
@@ -282,7 +287,10 @@ inline void build_lut_gemv(__local uint *lut) {
 #endif
             r += p;
         }
-        lut[LUT_IDX(m, s)] = v;
+#ifdef PROBE_LUTZ
+        v &= PROBE_LUTZ;
+#endif
+        lut[(LUT_IDX(m, s) << LRP) | ((uint)idx & (REP - 1u))] = v;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 }
@@ -299,6 +307,8 @@ inline uint2 lut_codes(uint e) {
 #else
 #define CODE_SCALE 1.0f
 typedef uint2 lut_t;
+#define LRP 0
+#define REP 1
 #define build_lut_gemv(l) build_lut(l, AP_POST)
 #define lut_codes(e) (e)
 #endif
@@ -314,27 +324,85 @@ inline uint2 slm_gather32(uint2 a) {
         "}\n" : "=rw"(r) : "rw"(a));
     return r;
 }
+// two SLM32 results (lookups g..g+3) -> one k16 B operand: codes 0,1 by an AND, codes 2,3 by one 16-bit shl per GRF
+inline int8 widen4(uint2 r0, uint2 r1) {
+    int8 b;
+    __asm__("{\n"
+        ".decl X0 v_type=G type=ud num_elts=32 align=GRF alias=<%1,0>\n"
+        ".decl X1 v_type=G type=ud num_elts=32 align=GRF alias=<%2,0>\n"
+        ".decl W0 v_type=G type=uw num_elts=64 align=GRF alias=<%1,0>\n"
+        ".decl W1 v_type=G type=uw num_elts=64 align=GRF alias=<%2,0>\n"
+        ".decl BD v_type=G type=ud num_elts=128 align=GRF alias=<%0,0>\n"
+        ".decl BW v_type=G type=uw num_elts=256 align=GRF alias=<%0,0>\n"
+        "and (M1_NM, 16) BD(0,0)<1> X0(0,0)<1;1,0> 0xff00ff00:ud\n"
+        "shl (M1_NM, 32) BW(1,0)<1> W0(0,0)<1;1,0> 0x8:uw\n"
+        "and (M1_NM, 16) BD(2,0)<1> X0(1,0)<1;1,0> 0xff00ff00:ud\n"
+        "shl (M1_NM, 32) BW(3,0)<1> W0(1,0)<1;1,0> 0x8:uw\n"
+        "and (M1_NM, 16) BD(4,0)<1> X1(0,0)<1;1,0> 0xff00ff00:ud\n"
+        "shl (M1_NM, 32) BW(5,0)<1> W1(0,0)<1;1,0> 0x8:uw\n"
+        "and (M1_NM, 16) BD(6,0)<1> X1(1,0)<1;1,0> 0xff00ff00:ud\n"
+        "shl (M1_NM, 32) BW(7,0)<1> W1(1,0)<1;1,0> 0x8:uw\n"
+        "}\n" : "=rw"(b) : "rw"(r0), "rw"(r1));
+    return b;
+}
 #endif
 
 inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *b0, int8 *b1) {
     uint d[16];
 #if defined(SLM32) && defined(NPS) && defined(LUT_HB) && HB_BYTES == 4
+#ifdef LB0
+    const uint lb = 0u;  // the LUT is the kernel's only SLM object (validated)
+#else
     const uint lb = (uint)(size_t)lut;
+#endif
+#if LRP == 5  // 32 copies: lookup g even reads copy lane, g odd copy lane + 16 (one SIMD32 message, 32 banks)
+    const uint lb0 = lb + 4 * get_sub_group_local_id(), lb1 = lb0 + 64;
+#else
+    const uint lb0 = lb + 4 * (get_sub_group_local_id() & (REP - 1)), lb1 = lb0;
+#endif
     uint o[8];
+#define SHF(x, n) ((n) >= 0 ? (x) >> (n) : (x) << -(n))
 #pragma unroll
     for (int g = 0; g < 8; ++g) {
 #ifdef LUT_T
-        const uint ms = (g ? bmp >> (4 * g - 2) : bmp << 2) & 0x3cu;
-        o[g] = lb + (ms | ((w << 6) & 0x3c0u));
+        const uint ms = SHF(bmp, 4 * g - 2 - LRP) & (0x3cu << LRP);
+        o[g] = (g & 1 ? lb1 : lb0) + (ms | ((w << (6 + LRP)) & (0x3c0u << LRP)));
+#elif defined(PROBE_MMASK) || defined(PROBE_SMASK)
+#ifndef PROBE_MMASK
+#define PROBE_MMASK 0x3c0u
+#endif
+#ifndef PROBE_SMASK
+#define PROBE_SMASK 0x3cu
+#endif
+        const uint pz = get_num_groups(1) > 100000u ? ~0u : 0u;  // runtime 0: keeps the probe masks unfolded
+        const uint ms = SHF(bmp, 4 * g - 6 - LRP) & ((PROBE_MMASK | (0x3c0u & pz)) << LRP);
+        o[g] = (g & 1 ? lb1 : lb0) + (ms | ((w << (2 + LRP)) & ((PROBE_SMASK | (0x3cu & pz)) << LRP)));
 #else
-        const uint ms = (g >= 2 ? bmp >> (4 * g - 6) : bmp << (6 - 4 * g)) & 0x3c0u;
-        o[g] = lb + (ms | ((w << 2) & 0x3cu));
+        const uint ms = SHF(bmp, 4 * g - 6 - LRP) & (0x3c0u << LRP);
+        o[g] = (g & 1 ? lb1 : lb0) + (ms | ((w << (2 + LRP)) & (0x3cu << LRP)));
 #endif
         w >>= popcount(ms);
     }
+#undef SHF
+#ifdef W16
+    uint2 rr[4];
+#pragma unroll
+    for (int g = 0; g < 8; g += 2) rr[g / 2] = slm_gather32((uint2)(o[g], o[g + 1]));
+    *b0 = widen4(rr[0], rr[1]);
+    *b1 = widen4(rr[2], rr[3]);
+    return;
+#endif
 #pragma unroll
     for (int g = 0; g < 8; g += 2) {
+#if defined(PROBE_SLM)
+        // probes (wrong codes): conflict-free lane-private SLM addresses / no SLM read, same decode work
+        __asm__ volatile("" :: "rw"(o[g]), "rw"(o[g + 1]));
+        const uint2 r = slm_gather32((uint2)(lb + 4 * get_sub_group_local_id(), lb + 64 + 4 * get_sub_group_local_id()));
+#elif defined(PROBE_NOSLM)
+        const uint2 r = (uint2)(o[g], o[g + 1]);
+#else
         const uint2 r = slm_gather32((uint2)(o[g], o[g + 1]));
+#endif
         const uint2 e0 = lut_codes(r.x), e1 = lut_codes(r.y);
         d[2 * g] = e0.x;
         d[2 * g + 1] = e0.y;
@@ -384,8 +452,11 @@ __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
 __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *B,
         const __global dt *S, const __global uint *SR, __global ct *C, EPI_ARGS,
         int M, int N, int K) {
-    __local lut_t lut[256];
+    __local lut_t lut[256 * REP];
     build_lut_gemv(lut);
+#ifdef LB0
+    __asm__ volatile("" :: "rw"((uint)(size_t)lut));  // the asm gathers read it; keeps the table stores alive
+#endif
 
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
@@ -406,6 +477,9 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
 #endif
 
     float acc = 0.0f;
+#ifdef PROBE_ALU
+    uint junk = lane;
+#endif
     if (n0 < N) {
         for (int k = k_begin; k < k_end; k += KSTEP) {
             uint bm[NBLK];
@@ -468,6 +542,10 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
                 const uint sw = sign_window(q0, w0, r[b]);
 #endif
                 unpack_block_gemv(lut, bm[b], sw, &b0, &b1);
+#ifdef PROBE_ALU
+                for (int i = 0; i < PROBE_ALU; ++i)
+                    __asm__ volatile("add (M1, 16) %0(0,0)<1> %0(0,0)<1;1,0> %1(0,0)<1;1,0>\n" : "+rw"(junk) : "rw"(sw));
+#endif
                 p = MAD(as_short(AE(b, 0)), b0, p);
                 p = MAD(as_short(AE(b, 1)), b1, p);
             }
@@ -475,6 +553,9 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
             acc = p * (TOF((ushort)sc) * CODE_SCALE) + acc;
         }
     }
+#ifdef PROBE_ALU
+    __asm__ volatile("" :: "rw"(junk));
+#endif
 #else
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
