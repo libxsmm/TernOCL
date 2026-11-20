@@ -226,8 +226,46 @@ inline uint scale_operand(uint sc, int ap) {
 #ifndef HB_WIDEN
 #define HB_WIDEN 2
 #endif
+#ifndef HB_BYTES
+#define HB_BYTES 4
+#endif
 
-#ifdef LUT_HB
+#if defined(LUT_HB) && HB_BYTES != 4
+// HB_BYTES = 2 / 1: codes 0 / +2 / -2 (fp16 0x0000 / 0x4000 / 0xc000) use only bits 14-15, so a code is a 2-bit
+// field (bit0 -> 14, bit1 -> 15): code i at bits 6-2i..7-2i of a byte (<< 8 for ushort entries). The table's
+// factor 2 is undone in the post-scale.
+#define CODE_SCALE 0.5f
+#if HB_BYTES == 2
+typedef ushort lut_t;
+#define HB_SH 8
+#else
+typedef uchar lut_t;
+#define HB_SH 0
+#endif
+inline void build_lut_gemv(__local lut_t *lut) {
+    const int n = get_local_size(0);
+    for (int idx = get_local_id(0); idx < 256; idx += n) {
+        const uint m = (uint)idx >> 4, s = (uint)idx & 15u;
+        uint v = 0, r = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint p = (m >> i) & 1u;
+            v |= (p ? (((s >> r) & 1u) ? 3u : 1u) : 0u) << (6 - 2 * i);
+            r += p;
+        }
+        lut[LUT_IDX(m, s)] = (lut_t)(v << HB_SH);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+inline uint2 lut_codes(uint e) {
+#ifdef HB_MUL
+    return (uint2)((e * (0x04000100u >> HB_SH)) & 0xc000c000u, (e * (0x40001000u >> HB_SH)) & 0xc000c000u);
+#else
+    return (uint2)(((e << (8 - HB_SH)) | (e << (26 - HB_SH))) & 0xc000c000u,
+                   ((e << (12 - HB_SH)) | (e << (30 - HB_SH))) & 0xc000c000u);
+#endif
+}
+#elif defined(LUT_HB)
+#define CODE_SCALE 1.0f
 typedef uint lut_t;
 inline void build_lut_gemv(__local uint *lut) {
     const int n = get_local_size(0);
@@ -259,6 +297,7 @@ inline uint2 lut_codes(uint e) {
 #endif
 }
 #else
+#define CODE_SCALE 1.0f
 typedef uint2 lut_t;
 #define build_lut_gemv(l) build_lut(l, AP_POST)
 #define lut_codes(e) (e)
@@ -363,7 +402,7 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
                 p = MAD(as_short(AE(b, 1)), b1, p);
             }
 #undef AE
-            acc = p * TOF((ushort)sc) + acc;
+            acc = p * (TOF((ushort)sc) * CODE_SCALE) + acc;
         }
     }
 #else
