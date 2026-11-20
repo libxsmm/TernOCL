@@ -229,8 +229,38 @@ inline uint scale_operand(uint sc, int ap) {
 #ifndef HB_BYTES
 #define HB_BYTES 4
 #endif
+#ifndef LUT_ENTRIES
+#define LUT_ENTRIES 256
+#endif
 
-#if defined(LUT_HB) && HB_BYTES != 4
+#ifdef PM
+// 16-entry table on the presence nibble m only, codes +-2 (fp16 high byte 0x40 / 0xc0: presence = bit 6, sign = bit 7),
+// rows 0-3 in bytes 1, 3, 0, 2 (HB_WIDEN 2). Entry (MM, MD): MD = bit 7 of the present rows' bytes, MM = sum of
+// 2^(t_j - j) over present rows j-th in rank, so (s * MM) & MD deposits the compact signs s carry-free (copies are
+// >= 8 bits apart, each 4 wide). Codes: (MD >> 1) | ((s * MM) & MD).
+#define CODE_SCALE 0.5f
+#undef LUT_ENTRIES
+#define LUT_ENTRIES 16
+typedef uint2 lut_t;
+inline uint2 pm_entry(uint m) {
+    uint mm = 0, md = 0, j = 0;
+    for (int i = 0; i < 4; ++i)
+        if ((m >> i) & 1u) {
+            const uint t = 8u * (i == 0 ? 1u : i == 1 ? 3u : i == 2 ? 0u : 2u) + 7u;
+            mm |= 1u << (t - j);
+            md |= 1u << t;
+            ++j;
+        }
+    return (uint2)(mm, md);
+}
+inline void build_lut_gemv(__local uint2 *lut) {
+    for (int idx = get_local_id(0); idx < 16; idx += get_local_size(0)) lut[idx] = pm_entry((uint)idx);
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+#define LRP 0
+#define REP 1
+#define lut_codes(e) ((uint2)((uint)(e).x, (uint)(e).y))
+#elif defined(LUT_HB) && HB_BYTES != 4
 // HB_BYTES = 2 / 1: codes 0 / +2 / -2 (fp16 0x0000 / 0x4000 / 0xc000) use only bits 14-15, so a code is a 2-bit
 // field (bit0 -> 14, bit1 -> 15): code i at bits 6-2i..7-2i of a byte (<< 8 for ushort entries). The table's
 // factor 2 is undone in the post-scale.
@@ -421,6 +451,28 @@ inline void pk_widen(uint2 r0, uint2 r1, uint2 r2, uint2 r3, int8 *b0, int8 *b1)
 
 inline void unpack_block_gemv(__local const lut_t *lut, uint bmp, uint w, int8 *b0, int8 *b1) {
     uint d[16];
+#ifdef PM
+#ifdef PMS
+    const uint2 pe = pm_entry(get_sub_group_local_id());
+#endif
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint m = (bmp >> (4 * g)) & 15u;
+        const uint s = w & 15u;
+        w >>= popcount(m);
+#ifdef PMS
+        const uint2 e = (uint2)(intel_sub_group_shuffle(pe.x, m), intel_sub_group_shuffle(pe.y, m));
+#else
+        const uint2 e = lut[m];
+#endif
+        const uint hb = (e.y >> 1) | ((s * e.x) & e.y);
+        d[2 * g] = hb & 0xff00ff00u;
+        d[2 * g + 1] = (hb << 8) & 0xff00ff00u;
+    }
+    *b0 = as_int8((uint8)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
+    *b1 = as_int8((uint8)(d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]));
+    return;
+#endif
 #if defined(SLM32) && defined(NPS) && defined(LUT_HB) && HB_BYTES == 4
 #ifdef LB0
     const uint lb = 0u;  // the LUT is the kernel's only SLM object (validated)
@@ -530,7 +582,7 @@ __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
 __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *B,
         const __global dt *S, const __global uint *SR, __global ct *C, EPI_ARGS,
         int M, int N, int K) {
-    __local lut_t lut[256 * REP];
+    __local lut_t lut[LUT_ENTRIES * REP];
     build_lut_gemv(lut);
 #ifdef LB0
     __asm__ volatile("" :: "rw"((uint)(size_t)lut));  // the asm gathers read it; keeps the table stores alive
@@ -547,11 +599,16 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
 
     const size_t bw = (size_t)(K / 32) * N;
     const __global uint *signs = B + bw + N;
-    const uint off = n0 < N ? B[bw + n0 + lane] : 0u;
-    uint rank = (LS > 1 && sgk > 0 && n0 < N) ? SR[(size_t)(sgk - 1) * N + n0 + lane] : 0u;
+#ifdef PROBE_NODRAM
+    const int nd = n0 & (get_num_groups(1) > 100000u ? ~0 : 0);  // runtime 0: every sub-group decodes tile 0 (cache-resident)
+#else
+    const int nd = n0;
+#endif
+    const uint off = n0 < N ? B[bw + nd + lane] : 0u;
+    uint rank = (LS > 1 && sgk > 0 && n0 < N) ? SR[(size_t)(sgk - 1) * N + nd + lane] : 0u;
     const __global dt *Arow = A + (size_t)m0 * K;
 #if defined(SPTR) && defined(U2)
-    const __global dt *Sp = S + (size_t)(k_begin / GS) * N + n0;
+    const __global dt *Sp = S + (size_t)(k_begin / GS) * N + nd;
 #endif
 
     float acc = 0.0f;
@@ -562,7 +619,7 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
         for (int k = k_begin; k < k_end; k += KSTEP) {
             uint bm[NBLK];
 #ifdef U2
-            intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
+            intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(nd, k / 32), bm);
 #else
             intel_sub_group_2d_block_read_32b_2r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
 #endif
@@ -570,7 +627,7 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
             const uint sc = intel_sub_group_block_read_us((const __global ushort *)Sp);
             Sp += N;
 #else
-            const uint sc = intel_sub_group_block_read_us((const __global ushort *)(S + (size_t)(k / GS) * N + n0));
+            const uint sc = intel_sub_group_block_read_us((const __global ushort *)(S + (size_t)(k / GS) * N + nd));
 #endif
             // a(b, h) = A[k + 32 b + 16 h + lane]
 #ifdef A2D
@@ -630,8 +687,12 @@ __kernel void bitcos_fp16_upcvt_gemv(const __global dt *A, const __global uint *
                     __asm__ volatile("add (M1, 16) %0(0,0)<1> %0(0,0)<1;1,0> %1(0,0)<1;1,0>\n" : "+rw"(junk) : "rw"(sw));
 #endif
 #endif
+#ifdef PROBE_NODPAS
+                __asm__ volatile("" :: "rw"(b0), "rw"(b1), "rw"(AE(b, 0)), "rw"(AE(b, 1)));
+#else
                 p = MAD(as_short(AE(b, 0)), b0, p);
                 p = MAD(as_short(AE(b, 1)), b1, p);
+#endif
             }
 #undef AE
             acc = p * (TOF((ushort)sc) * CODE_SCALE) + acc;
