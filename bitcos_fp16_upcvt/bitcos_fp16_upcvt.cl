@@ -217,6 +217,9 @@ inline uint scale_operand(uint sc, int ap) {
 #if defined(BF16) || GEMV_AP != AP_POST || SGM != 1
 #error "LUT_HB / U2 / A2D: fp16 post-scale GEMV with SGM = 1 only"
 #endif
+#if defined(LB0) && LS > 1
+#undef LB0  // the K-slice reduction array shares SLM: the LUT offset is not known to be 0
+#endif
 #ifdef U2
 #define KSTEP 128
 #else
@@ -265,6 +268,8 @@ inline void build_lut_gemv(__local uint2 *lut) {
 // field (bit0 -> 14, bit1 -> 15): code i at bits 6-2i..7-2i of a byte (<< 8 for ushort entries). The table's
 // factor 2 is undone in the post-scale.
 #define CODE_SCALE 0.5f
+#define LRP 0
+#define REP 1
 #if HB_BYTES == 2
 typedef ushort lut_t;
 #define HB_SH 8
