@@ -24,6 +24,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bitcos.hpp"
@@ -52,6 +53,9 @@ struct RunConfig {
     int mt_m = 0, mt_n = 16, wg_m = 1, wg_n = 4;  // mt_m > 0: bitcos_fp16_upcvt_gemm_mt
     std::string cl_path, extra_opts;
     bool print_build_log = false;
+    std::string trace;     // per-iteration "wall_s dev_ms" lines
+    double pace_ms = 0.0;  // host sleep between iterations
+    bool nowait = false;   // enqueue all timed iterations back to back, then wait
     Epilogue epi;
 };
 
@@ -265,6 +269,18 @@ static void run(RunConfig cfg) {
 
     double dev_ns = 0.0, host_ms = 0.0, bsum = 0.0;
     int timed = 0;
+    std::vector<std::pair<double, double>> tr;
+    std::vector<cl_event> pend;
+    auto wall = [] { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); };
+    auto account = [&](cl_event e, int s, double w) {
+        cl_ulong st, en;
+        CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_START, sizeof st, &st, nullptr));
+        CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_END, sizeof en, &en, nullptr));
+        dev_ns += (double)(en - st);
+        bsum += (double)bbytes[s];
+        ++timed;
+        tr.emplace_back(w, (double)(en - st) / 1e6);
+    };
     for (int it = 0; it < sets + cfg.iters; ++it) {
         const int s = it % sets;
         const cl_mem args[7] = {dA[s], dB[s], dS[s], dSR[s], dC[s], dO[s], dBias[s]};
@@ -275,18 +291,30 @@ static void run(RunConfig cfg) {
         cl_event e;
         auto t0 = std::chrono::high_resolution_clock::now();
         CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &e));
+        if (cfg.nowait && it >= sets) {
+            pend.push_back(e);
+            continue;
+        }
         CL_CHECK(clWaitForEvents(1, &e));
         auto t1 = std::chrono::high_resolution_clock::now();
         if (it >= sets) {
-            cl_ulong st, en;
-            CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_START, sizeof st, &st, nullptr));
-            CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_END, sizeof en, &en, nullptr));
-            dev_ns += (double)(en - st);
+            account(e, s, wall());
             host_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            bsum += (double)bbytes[s];
-            ++timed;
         }
         clReleaseEvent(e);
+        if (cfg.pace_ms > 0.0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(cfg.pace_ms));
+    }
+    if (!pend.empty()) {
+        CL_CHECK(clFinish(q));
+        for (size_t i = 0; i < pend.size(); ++i) {
+            account(pend[i], (int)((sets + i) % sets), wall());
+            clReleaseEvent(pend[i]);
+        }
+    }
+    if (!cfg.trace.empty()) {
+        std::ofstream f(cfg.trace);
+        f << std::fixed << std::setprecision(6);
+        for (auto &p : tr) f << p.first << " " << p.second << "\n";
     }
     if (timed) {
         const double dms = dev_ns / 1e6 / timed, hms = host_ms / timed;
@@ -380,6 +408,9 @@ int main(int argc, char **argv) {
         }
         else if (a == "--out-f32") cfg.epi.out_f32 = true;
         else if (a == "--build-log") cfg.print_build_log = true;
+        else if (a == "--trace" && i + 1 < argc) cfg.trace = argv[++i];
+        else if (a == "--pace-ms" && i + 1 < argc) cfg.pace_ms = std::atof(argv[++i]);
+        else if (a == "--nowait") cfg.nowait = true;
         else {
             std::cout << "Usage: " << argv[0]
                       << " [--m M] [--n N] [--k K] [--z Z] [--dtype fp16|bf16] [--iters N] [--no-validate]\n"
