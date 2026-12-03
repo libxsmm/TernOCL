@@ -21,6 +21,81 @@ This is the layout of `xetla_vllm_plugin.pack_bitcos` (host port in
 [../common/bitcos.hpp](../common/bitcos.hpp)). N must be a multiple of 16 and
 K a multiple of `64 * LS`; the GEMV takes M = 1..8, the M-tiled GEMM any M.
 
+## BKM: fastest GEMV (`wls`, M = 1)
+
+The fastest kernel so far is the M = 1 fp16 GEMV on the sign-interleaved layout with the `wls` defines
+below. Every define is opt-in; without them this is the paper's kernel.
+
+```bash
+source /swtools/intel/2026.0/oneapi-vars.sh --force
+source /swtools/intel-gpu/latest/intel_gpu_vars.sh  # GPU runtime, on nodes without a system one
+unset IGC_ShaderDumpEnable IGC_DumpToCustomDir      # never time with shader dumps on
+make && cd build  # run from build/: OpenCL resolves the kernel's #include in the cwd first
+W="-DLUT_HB -DU2 -DA2D -DNPS -DSLM32 -DLB0 -DSGP -DW16"
+G="--sign-il --m 1 --n 32768 --k 16384 --z 0.40"
+./bitcos_fp16_upcvt_ocl $G --wgn 64 --ls 1 --opts "$W" --iters 20 --no-validate                       # Arc Pro B70
+taskset -c 4 ./bitcos_fp16_upcvt_ocl $G --wgn 32 --ls 1 --opts "$W -DLUT_T" --iters 20 --no-validate  # Arc 140V
+./bitcos_fp16_upcvt_ocl $G --wgn 64 --ls 1 --opts "$W" --iters 2 --sets 2 --distinct-sets  # validate: 2/2 sets PASSED
+```
+
+| define | effect | constraint |
+| --- | --- | --- |
+| `--sign-il` | signs packed interleaved (`SIGN_IL`): the 16 lanes' sign words share a 64 B line | needed by `SGP` |
+| `LUT_HB` | 4-byte table entries (the four fp16 high bytes), widened in registers | M = 1, fp16, post-scale |
+| `U2` | 128 K rows per iteration | K % (128 * LS) == 0 |
+| `A2D` | A by a 2D block read | 64 B-aligned A; < 1%, leave it out where that is not guaranteed |
+| `NPS` | presence nibble extracted straight into the table byte offset | `LUT_HB` |
+| `SLM32` | two lookups per SIMD32 SLM gather (inline vISA) | `NPS` |
+| `LB0` | table at SLM address 0, so the address math folds | dropped when LS > 1 |
+| `SGP` | sign words from one 64-bit base plus immediate offsets | `--sign-il` |
+| `W16` | lookups widened straight into the DPAS operand by 16-bit shifts | `SLM32` |
+| `LUT_T` | transposed table: distinct adjacent entries in one gather are slow on Xe2-LPG | Lunar Lake only, no gain on the B70 |
+| `PFD=2` | bitmap prefetch two steps ahead | tuning knob; none of the winners below use it |
+
+Measuring:
+
+* **Burst** (the paper's method): `--iters 20` over >= 2 GiB of rotating weight sets (default
+  `--weights-gib 2`), mean device-event time (`Avg dev time`). Alternate BITCOS with the int2 baseline
+  ([../int2_fp16_upcvt](../int2_fp16_upcvt) at its own best tile) for 3 rounds and take medians.
+* **Tiles:** tune per shape and z over `--wgn` 32-256 x `--ls` 1-16, and re-time the top 3 with `-DPFD=2`.
+* **Lunar Lake:** pin the host to an E-core (`taskset -c 4`) and idle 10-15 s between runs. After ~10 s of
+  load the package's PL1 lowers the GPU clock, and steady state is 20-40% slower than burst.
+* **Steady state:** trace a long run (`--trace` writes `wall_s dev_ms` per iteration) and average after the
+  clock settles (35 s on Lunar Lake). On the B70 (230 W card limit) the mean over `--iters 4000` is already
+  at the power-limited clock. `--pace-ms` sleeps between iterations; `--nowait` enqueues them all first.
+
+  ```bash
+  taskset -c 4 ./bitcos_fp16_upcvt_ocl $G --wgn 32 --ls 1 --opts "$W -DLUT_T" --iters 50000 --no-validate --trace t.txt
+  awk 'NR == 1 {t0 = $1} $1 - t0 >= 35 {s += $2; n++} END {print s / n " ms"}' t.txt
+  ```
+
+Reference, 32768 x 16384, M = 1, burst (B70 on an Arrow Lake host, Arc 140V host pinned to E-core 4):
+
+| GPU | z | `wls` | tile (wgn:LS) | int2 | speed-up |
+| --- | --- | --- | --- | --- | --- |
+| Arc Pro B70 | 0.30 | 0.210 ms | 256:1 | 0.240 ms | x1.14 |
+| Arc Pro B70 | 0.40 | 0.209 ms | 64:1 | 0.240 ms | x1.15 |
+| Arc Pro B70 | 0.50 | 0.206 ms | 256:1 | 0.240 ms | x1.16 |
+| Arc 140V | 0.30 | 1.181 ms | 32:1 | 1.356 ms | x1.15 |
+| Arc 140V | 0.40 | 1.120 ms | 32:1 | 1.358 ms | x1.21 |
+| Arc 140V | 0.50 | 1.084 ms | 32:1 | 1.355 ms | x1.25 |
+
+The paper kernel takes about 0.23 ms (B70) and 1.26 ms (Arc 140V, `-DLUT_T`) here. In steady state the
+lead shrinks: x1.04-1.06 on the Arc 140V at z = 0.40 (1.58-1.60 vs 1.65-1.68 ms); on the B70 (4000
+iterations) x1.02 at z = 0.30 and x0.99 at z = 0.50.
+
+**In OpenVINO:** branch `feature_integrate_2bit_ocl_kernels_bitcos_wls` of
+[libxsmm/openvino_ternary_support](https://github.com/libxsmm/openvino_ternary_support/tree/feature_integrate_2bit_ocl_kernels_bitcos_wls)
+pins this kernel as its TernOCL submodule. Run with `OV_TERNOCL_INT2_BITCOS=1
+OV_TERNOCL_INT2_BITCOS_XOPTS="-DLUT_HB -DU2 -DNPS -DSLM32 -DLB0 -DSGP -DW16"`. The plugin adds `SIGN_IL`,
+adds `LUT_T` on integrated GPUs and halves LS until K % (128 * LS) == 0; `A2D` stays out because OpenVINO
+does not guarantee its alignment. Without the variable the plugin runs the paper kernel.
+
+**Tried, not adopted** (opt-in, off by default): `PK` (two lookups per 16-bit op: 10% fewer instructions,
+same time), `PM` / `PMS` (16-entry presence table with multiply-deposited signs: 21% / 4.7x slower),
+`HB_BYTES=2|1` (2-9% slower), `SPTR` (fewer instructions, not faster), `LRP` (lane-private table copies:
+2-140% slower). `PROBE_*` are bottleneck probes that compute wrong results.
+
 ## Kernel ([bitcos_fp16_upcvt.cl](bitcos_fp16_upcvt.cl))
 
 Per lane (one output column) and 64-row K step, the same messages as XeTLA

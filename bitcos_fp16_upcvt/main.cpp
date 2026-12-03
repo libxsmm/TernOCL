@@ -416,7 +416,7 @@ int main(int argc, char **argv) {
                       << " [--m M] [--n N] [--k K] [--z Z] [--dtype fp16|bf16] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--sgm 1|2|4|8] [--wgn W | --nsg S]\n"
                          "       [--ls L] [--int-apply | --visa-hmul | --simt-mul] [--sign-il] [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
-                         "       [--postop 0|1|2|3|4] [--out-f32]\n";
+                         "       [--postop 0|1|2|3|4] [--out-f32] [--trace file] [--pace-ms MS] [--nowait]\n";
             return a == "-h" || a == "--help" ? 0 : 1;
         }
     }
