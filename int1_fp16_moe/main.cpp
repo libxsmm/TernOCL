@@ -8,6 +8,7 @@
 #include <CL/cl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -267,9 +268,13 @@ int main(int argc, char **argv) {
 
     // timing: every iteration walks all layers once, after enough warm-up for the
     // GPU clocks to ramp (the host-side setup leaves it idle; 10 cold iterations read ~1.7x slow)
-    for (int w = 0; w < 50; ++w)
+    // warm up for WARM_MS of back-to-back layers: the GPU clock ramps slowly after the idle host setup
+    const double warm_ms = std::getenv("WARM_MS") ? std::atof(std::getenv("WARM_MS")) : 1000.0;
+    for (const auto w0 = std::chrono::steady_clock::now();
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < warm_ms;) {
         for (int l = 0; l < sets; ++l) run_layer(l, nullptr);
-    CL_CHECK(clFinish(q));
+        CL_CHECK(clFinish(q));
+    }
     std::vector<double> t_gu, t_dn, t_rd;
     for (int it = 0; it < iters; ++it)
         for (int l = 0; l < sets; ++l) {

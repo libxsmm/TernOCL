@@ -6,6 +6,7 @@
 //
 //   make && cd build && ./bitcos_moe_prefill_ocl --t 1024 --z 0.40 --tile 32,16,1,4
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -47,10 +48,11 @@ static std::string read_file(const std::string &p) {
 
 int main(int argc, char **argv) {
     int T = 1024, E = 128, TOPK = 8, H = 2048, I = 768, sets = 8, iters = 10, check = 4;
+    bool y16 = false;  // Y (down output) in DT instead of fp32
     Tile tile;
     std::string dir = ".", xopts = " -DSIGN_IL -DLUT_T";
     double z = 0.40;
-    int il_pad = 2;
+    int il_pad = 0, qmode = -1;  // qmode >= 0: BITCOS -> int2 codes on the s8 x s2 DPAS (bitcos_moe_i8.cl)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&] { return std::string(argv[++i]); };
@@ -67,9 +69,12 @@ int main(int argc, char **argv) {
             std::istringstream in(next());
             in >> tile.mt_m >> c >> tile.mt_n >> c >> tile.wg_m >> c >> tile.wg_n;
         } else if (a == "--dir") dir = next();
+        else if (a == "--y16") y16 = true;
         else if (a == "--z") z = std::stod(next());
         else if (a == "--il-pad") il_pad = std::stoi(next());
+        else if (a == "--int8") qmode = std::stoi(next());
         else if (a == "--opts") xopts = " " + next();
+        else if (a == "--add") xopts += " " + next();
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--t T] [--e E] [--topk K] [--h H] [--i I] [--z Z] [--sets S] [--iters N] [--check C]"
@@ -98,13 +103,15 @@ int main(int argc, char **argv) {
     std::cout << "Prefill: T=" << T << " E=" << E << " topk=" << TOPK << " H=" << H << " I=" << I << " tile " << tile.mt_m
               << "x" << tile.mt_n << " wg " << tile.wg_m << "x" << tile.wg_n << " BITCOS z=" << z << xopts << "\n";
 
-    const std::string src = read_file(dir + "/bitcos_moe_prefill.cl");
+    const bool int8 = qmode >= 0;
+    const std::string src = read_file(dir + (int8 ? "/bitcos_moe_i8.cl" : "/bitcos_moe_prefill.cl"));
     auto build = [&](const std::string &extra) {
         const char *p = src.c_str();
         cl_program prog = clCreateProgramWithSource(ctx, 1, &p, nullptr, &err);
         CL_CHECK(err);
         const std::string opts = "-cl-std=CL3.0 -I " + dir + " -DTOPK=" + std::to_string(TOPK) + " -DNUM_EXPERTS=" +
-                                 std::to_string(E) + tile.opts() + extra + xopts;
+                                 std::to_string(E) + tile.opts() + extra + xopts +
+                                 (int8 ? " -DQMODE=" + std::to_string(qmode) + (qmode == 0 ? " -DWRITE_Q" : "") : "");
         err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
         if (err != CL_SUCCESS) {
             size_t len = 0;
@@ -116,15 +123,19 @@ int main(int argc, char **argv) {
         }
         return prog;
     };
-    cl_program p_up = build(""), p_gate = build(" -DPOSTOP=1"), p_down = build(" -DOUT_F32");
+    cl_program p_up = build(""), p_gate = build(" -DPOSTOP=1"), p_down = build(y16 ? " -DY16" : " -DOUT_F32");
     auto kern = [&](cl_program p, const char *n) {
         cl_kernel k = clCreateKernel(p, n, &err);
         CL_CHECK(err);
         return k;
     };
-    cl_kernel k_route = kern(p_up, "moe_route"), k_gather = kern(p_up, "moe_gather"),
-              k_up = kern(p_up, "bitcos_moe_gemm_mt"), k_gate = kern(p_gate, "bitcos_moe_gemm_mt"),
-              k_down = kern(p_down, "bitcos_moe_gemm_mt"), k_comb = kern(p_down, "moe_combine");
+    const char *gemm_name = int8 ? "bitcos_moe_gemm_mt_i8" : "bitcos_moe_gemm_mt";
+    cl_kernel k_route = kern(p_up, int8 ? "int2_moe_route" : "moe_route"),
+              k_gather = kern(p_up, int8 ? "int2_moe_gather" : "moe_gather"), k_up = kern(p_up, gemm_name),
+              k_gate = kern(p_gate, gemm_name), k_down = kern(p_down, gemm_name),
+              k_comb = kern(p_down, int8 ? "int2_moe_combine" : "moe_combine");
+    cl_kernel k_q1 = int8 ? kern(p_up, "quant_a") : nullptr, k_q2 = int8 ? kern(p_up, "quant_a") : nullptr;
+    cl_kernel k_gather_q = qmode == 0 ? kern(p_up, "int2_moe_gather_q") : nullptr;
 
     // layer 0 is packed (and kept for the reference); the other layers upload the same words
     std::mt19937 rng(42);
@@ -178,6 +189,10 @@ int main(int argc, char **argv) {
     cl_mem dMeta = buf((2 * E + 2) * 4), dPerm = buf(G * 4), dInv = buf(G * 4);
     cl_mem dXs = buf((size_t)G * H * 2), dU = buf((size_t)G * I * 2), dH = buf((size_t)G * I * 2),
            dY = buf((size_t)G * H * 4), dO = buf((size_t)T * H * 2);
+    // int8 path: per-(128-group, row) activation scales, rows padded to 32 as int2_int8_dpas.cl's LDSA
+    const size_t ldsa = (size_t)(G + 31) & ~size_t{31}, ldsa_t = (size_t)(T + 31) & ~size_t{31};
+    cl_mem dSA1 = buf(H / kGS * ldsa * 2), dSA2 = buf(I / kGS * ldsa * 2), dXq = buf((size_t)T * H),
+           dSAt = buf(H / kGS * ldsa_t * 2), dXsq = buf((size_t)G * H), dHq = buf((size_t)G * I);
 
     const size_t max_tiles = (size_t)(G + RPT - 1) / RPT + E;
     const size_t wg = 16 * tile.wg_m * tile.wg_n;
@@ -197,6 +212,36 @@ int main(int argc, char **argv) {
     auto run_layer = [&](int l, cl_event *ev) {
         set(k_route, 0, dIds), set(k_route, 1, dMeta), set(k_route, 2, dPerm), set(k_route, 3, dInv), set(k_route, 4, G);
         enq(k_route, {1024, 1}, {1024, 1}, ev ? &ev[0] : nullptr);
+        if (int8) {
+            // quant_a(A, SA, Aq, M, K); gemm(meta, A, Aq, SA, B, O, SB, C, Other, G, N, K)
+            auto quant = [&](cl_kernel k, cl_mem a, cl_mem sa, cl_mem aq, int M, int K, cl_event *e) {
+                set(k, 0, a), set(k, 1, sa), set(k, 2, aq), set(k, 3, M), set(k, 4, K);
+                enq(k, {(size_t)K / kGS * 16, (size_t)M}, {16, 1}, e);
+            };
+            auto gemm8 = [&](cl_kernel k, cl_mem a, cl_mem aq, cl_mem sa, const Dev &p, cl_mem c, cl_mem other, int N,
+                             int K, cl_event *e) {
+                set(k, 0, dMeta), set(k, 1, a), set(k, 2, aq), set(k, 3, sa), set(k, 4, p.B), set(k, 5, p.O),
+                    set(k, 6, p.S), set(k, 7, c), set(k, 8, other), set(k, 9, G), set(k, 10, N), set(k, 11, K);
+                enq(k, gemm_global(N), {wg, 1}, e);
+            };
+            if (qmode == 0) {
+                quant(k_q1, dX, dSAt, dXq, T, H, ev ? &ev[1] : nullptr);
+                set(k_gather_q, 0, dXq), set(k_gather_q, 1, dSAt), set(k_gather_q, 2, dPerm), set(k_gather_q, 3, dXsq),
+                    set(k_gather_q, 4, dSA1), set(k_gather_q, 5, T), set(k_gather_q, 6, G), set(k_gather_q, 7, H);
+                enq(k_gather_q, {256, (size_t)G}, {256, 1}, ev ? &ev[2] : nullptr);
+            } else {
+                set(k_gather, 0, dX), set(k_gather, 1, dPerm), set(k_gather, 2, dXs), set(k_gather, 3, H);
+                enq(k_gather, {256, (size_t)G}, {256, 1}, ev ? &ev[1] : nullptr);
+                quant(k_q1, dXs, dSA1, dXs, G, H, ev ? &ev[2] : nullptr);
+            }
+            gemm8(k_up, dXs, dXsq, dSA1, up[l], dU, dXs, I, H, ev ? &ev[3] : nullptr);
+            gemm8(k_gate, dXs, dXsq, dSA1, gate[l], dH, dU, I, H, ev ? &ev[4] : nullptr);
+            quant(k_q2, dH, dSA2, dHq, G, I, ev ? &ev[5] : nullptr);
+            gemm8(k_down, dH, dHq, dSA2, down[l], dY, dXs, H, I, ev ? &ev[6] : nullptr);
+            set(k_comb, 0, dY), set(k_comb, 1, dInv), set(k_comb, 2, dRW), set(k_comb, 3, dO), set(k_comb, 4, H);
+            enq(k_comb, {(size_t)(H + 63) / 64 * 64, (size_t)T}, {64, 1}, ev ? &ev[7] : nullptr);
+            return;
+        }
         set(k_gather, 0, dX), set(k_gather, 1, dPerm), set(k_gather, 2, dXs), set(k_gather, 3, H);
         enq(k_gather, {256, (size_t)G}, {256, 1}, ev ? &ev[1] : nullptr);
         gemm(k_up, dXs, up[l], dU, dXs, I, H, ev ? &ev[2] : nullptr);
@@ -240,18 +285,24 @@ int main(int argc, char **argv) {
     }
     const double rel = max_err / std::max(max_ref, 1e-30);
     std::cout << "check (" << std::min(T, check) << " tokens): max_abs_err " << std::scientific << std::setprecision(3)
-              << max_err << " (max |ref| " << max_ref << ", rel " << rel << ") " << (rel < 1e-2 ? "PASS" : "FAIL")
+              << max_err << " (max |ref| " << max_ref << ", rel " << rel << ") " << (rel < (int8 ? 5e-2 : 1e-2) ? "PASS" : "FAIL")
               << std::fixed << "\n";
 
-    for (int w = 0; w < 10; ++w)
+    // warm up for WARM_MS of back-to-back layers: the GPU clock ramps slowly after the idle host setup
+    const double warm_ms = std::getenv("WARM_MS") ? std::atof(std::getenv("WARM_MS")) : 1000.0;
+    for (const auto w0 = std::chrono::steady_clock::now();
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < warm_ms;) {
         for (int l = 0; l < sets; ++l) run_layer(l, nullptr);
-    CL_CHECK(clFinish(q));
-    const std::vector<const char *> names = {"route", "gather", "up", "gate", "down", "combine"};
+        CL_CHECK(clFinish(q));
+    }
+    std::vector<const char *> names = {"route", "gather", "up", "gate", "down", "combine"};
+    if (qmode == 1) names = {"route", "gather", "quant_x", "up", "gate", "quant_h", "down", "combine"};
+    if (qmode == 0) names = {"route", "quant_x", "gather_q", "up", "gate", "quant_h", "down", "combine"};
     const int n_ev = (int)names.size();
     std::vector<std::vector<double>> t(n_ev);
     for (int it = 0; it < iters; ++it)
         for (int l = 0; l < sets; ++l) {
-            cl_event ev[6];
+            cl_event ev[8];
             run_layer(l, ev);
             CL_CHECK(clWaitForEvents(n_ev, ev));
             for (int k = 0; k < n_ev; ++k) {

@@ -33,6 +33,7 @@ for v in $VARIANTS; do
       echo "$name dn[$f] $c $t us pass=$ok"; [[ -n "$t" && $ok == 1 ]] && lt $t ${bdt[$f]} && { bdt[$f]=$t; bd[$f]=$c; }; done
   done
   echo "# $name best: gu $bg ($bgt us) | dn ${bd[sep]} (${bdt[sep]} us incl. reduce) | fused ${bd[fused]} (${bdt[fused]} us)"
+  sleep ${COOL:-45}  # the back-to-back sweep drains the package power budget
   for f in sep fused; do ff=""; [[ $f == fused ]] && ff=--fused
     L=(); G=(); D=(); for r in $(seq $REPS); do sleep $PACE
       o=$(run $bin $x $ff --gu $bg --dn ${bd[$f]}); echo "$o" | tail -1

@@ -8,6 +8,7 @@
 #include <CL/cl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -61,8 +62,8 @@ static std::string read_file(const std::string &p) {
 int main(int argc, char **argv) {
     int T = 1, E = 128, TOPK = 8, H = 2048, I = 768, sets = 48, iters = 20;
     double z = 0.40;
-    int il_pad = 2;
-    bool fused = false;
+    int il_pad = 0;
+    bool fused = false, int8 = false;
     Tile gu, dn;
     std::string dir = ".";
     std::string xopts = "-DSIGN_IL -DLUT_HB -DU2 -DA2D -DNPS -DSLM32 -DLB0 -DSGP -DW16 -DLUT_T";
@@ -83,11 +84,12 @@ int main(int argc, char **argv) {
         else if (a == "--fused") fused = true;
         else if (a == "--opts") xopts = next();
         else if (a == "--add") xopts += " " + next();
+        else if (a == "--int8") int8 = true;
         else if (a == "--il-pad") il_pad = std::stoi(next());
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--t T] [--e E] [--topk K] [--h H] [--i I] [--z Z] [--sets S] [--iters N]"
-                         " [--gu nsg,ls,pfd] [--dn nsg,ls,pfd] [--dir kernel_dir] [--fused] [--opts \"-D...\"] [--il-pad 0|2]\n";
+                         " [--gu nsg,ls,pfd] [--dn nsg,ls,pfd] [--dir kernel_dir] [--fused] [--opts \"-D...\"] [--il-pad 0|2] [--int8]\n";
             return 1;
         }
     }
@@ -119,7 +121,7 @@ int main(int argc, char **argv) {
               << " I=" << I << " sets=" << sets << " BITCOS z=" << z << "\nTiles: gate_up " << gu.str() << ", down "
               << dn.str() << "\nOpts: " << xopts << "\n";
 
-    const std::string src = read_file(dir + "/bitcos_moe.cl");
+    const std::string src = read_file(dir + (int8 ? "/bitcos_moe_i8.cl" : "/bitcos_moe.cl"));
     auto build = [&](const Tile &t) {
         const char *p = src.c_str();
         cl_program prog = clCreateProgramWithSource(ctx, 1, &p, nullptr, &err);
@@ -142,8 +144,9 @@ int main(int argc, char **argv) {
         CL_CHECK(err);
         return k;
     };
-    cl_kernel k_gu = kern(pgu, "bitcos_moe_gate_up"), k_dn = kern(pdn, "bitcos_moe_down"),
-              k_rd = kern(pdn, "bitcos_moe_reduce"), k_ds = kern(pdn, "bitcos_moe_down_sum");
+    const std::string kp = int8 ? "bitcos_moe_i8_" : "bitcos_moe_";
+    cl_kernel k_gu = kern(pgu, (kp + "gate_up").c_str()), k_dn = kern(pdn, (kp + "down").c_str()),
+              k_rd = kern(pdn, (kp + "reduce").c_str()), k_ds = kern(pdn, (kp + "down_sum").c_str());
 
     // layer 0 is packed (and kept for the reference); the other layers upload the same words into their own buffers
     std::mt19937 rng(42);
@@ -254,11 +257,15 @@ int main(int argc, char **argv) {
     }
     const double rel = max_err / std::max(max_ref, 1e-30);
     std::cout << "check: max_abs_err " << std::scientific << std::setprecision(3) << max_err << " (max |ref| "
-              << max_ref << ", rel " << rel << ") " << (rel < 1e-2 ? "PASS" : "FAIL") << std::fixed << "\n";
+              << max_ref << ", rel " << rel << ") " << (rel < (int8 ? 5e-2 : 1e-2) ? "PASS" : "FAIL") << std::fixed << "\n";
 
-    for (int w = 0; w < 50; ++w)
+    // warm up for WARM_MS of back-to-back layers: the GPU clock ramps slowly after the idle host setup
+    const double warm_ms = std::getenv("WARM_MS") ? std::atof(std::getenv("WARM_MS")) : 1000.0;
+    for (const auto w0 = std::chrono::steady_clock::now();
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < warm_ms;) {
         for (int l = 0; l < sets; ++l) run_layer(l, nullptr);
-    CL_CHECK(clFinish(q));
+        CL_CHECK(clFinish(q));
+    }
     std::vector<double> t_gu, t_dn, t_rd;
     for (int it = 0; it < iters; ++it)
         for (int l = 0; l < sets; ++l) {

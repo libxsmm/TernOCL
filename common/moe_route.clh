@@ -9,6 +9,14 @@
 //
 //   meta (int): [0, E]      row offset of each expert in the sorted order
 //               [E+1, 2E+1] row-tile offset of each expert
+//   -DY16: Y in DT (half the Y traffic of fp32), combine accumulates in fp32
+#ifdef Y16
+#define YT dt
+#define YTOF(y) TOF(y)
+#else
+#define YT float
+#define YTOF(y) (y)
+#endif
 
 #if !defined(TERNOCL_SELECT_KERNELS) || defined(TERNOCL_KERNEL_MOE_ROUTE)
 __kernel void moe_route(const __global int *ids, __global int *meta, __global int *perm, __global int *inv, int G) {
@@ -53,7 +61,7 @@ __kernel void moe_gather(const __global dt *X, const __global int *perm, __globa
 #endif
 
 #if !defined(TERNOCL_SELECT_KERNELS) || defined(TERNOCL_KERNEL_MOE_COMBINE)
-__kernel void moe_combine(const __global float *Y, const __global int *inv, const __global dt *RW,
+__kernel void moe_combine(const __global YT *Y, const __global int *inv, const __global dt *RW,
         __global dt *O, int N) {
     const int n = get_global_id(0);
     const int t = get_global_id(1);
@@ -61,7 +69,7 @@ __kernel void moe_combine(const __global float *Y, const __global int *inv, cons
     float s = 0.0f;
     for (int j = 0; j < TOPK; ++j) {
         const int g = t * TOPK + j;
-        s += TOF(RW[g]) * Y[(size_t)inv[g] * N + n];
+        s += TOF(RW[g]) * YTOF(Y[(size_t)inv[g] * N + n]);
     }
     O[(size_t)t * N + n] = TO_DT(s);
 }

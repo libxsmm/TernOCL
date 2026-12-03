@@ -9,7 +9,17 @@ LDFLAGS   = -L$(ONEAPI)/lib -lOpenCL -fopenmp
 BUILD  = build
 TARGET = $(BUILD)/bitcos_moe_ocl
 
-all: $(TARGET) $(BUILD)/bitcos_moe_prefill_ocl $(BUILD)/bitcos_moe.cl $(BUILD)/bitcos_moe_prefill.cl $(BUILD)/moe_route.clh $(BUILD)/bitcos_fp16_upcvt.cl $(BUILD)/epilogue.clh
+all: $(TARGET) $(BUILD)/bitcos_moe_prefill_ocl $(BUILD)/bitcos_moe.cl $(BUILD)/bitcos_moe_prefill.cl $(BUILD)/moe_route.clh $(BUILD)/bitcos_fp16_upcvt.cl $(BUILD)/epilogue.clh \
+     $(BUILD)/bitcos_moe_i8.cl $(BUILD)/int2_moe_prefill_int8.cl $(BUILD)/int2_int8_dpas.cl
+
+$(BUILD)/bitcos_moe_i8.cl: bitcos_moe_i8.cl | $(BUILD)
+	cp $< $@
+
+$(BUILD)/int2_moe_prefill_int8.cl: ../int2_moe/int2_moe_prefill_int8.cl | $(BUILD)
+	cp $< $@
+
+$(BUILD)/int2_int8_dpas.cl: ../int2_via_int2_x_int8_dpas/int2_int8_dpas.cl | $(BUILD)
+	cp $< $@
 
 $(TARGET): main.cpp bitcos_moe.hpp ../common/dt16.hpp ../common/bitcos.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)

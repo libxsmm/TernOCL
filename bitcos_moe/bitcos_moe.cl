@@ -26,6 +26,80 @@
 #endif
 
 // sum over this sub-group's K slice of A[0:K] . B[:, n0 + lane]; n0 < N
+#ifdef SWP
+// Software-pipelined: the bitmap of step k+2 and the sign gathers of step k+1 are in flight while step k
+// decodes, so the bitmap -> popcount -> gather dependency costs no DRAM round trip per step.
+#define BM_READ(bm, k) intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, (k) / 32), bm)
+#define S_READ(k) intel_sub_group_block_read_us((const __global ushort *)(S + (size_t)((k) / GS) * N + n0))
+inline float bc_dot(__local const lut_t *lut, const __global dt *Arow, const __global uint *B,
+        const __global dt *S, const __global uint *SR, int N, int K, int n0, int sgk) {
+    const int lane = get_sub_group_local_id();
+    const int kslice = K / LS;
+    const int k_begin = sgk * kslice, k_end = k_begin + kslice;
+    const size_t bw = (size_t)(K / 32) * N;
+    const __global uint *signs = B + bw + N;
+    const uint off = B[bw + n0 + lane];
+    uint bmc[NBLK], bmn[NBLK], rc[NBLK + 1];
+    BM_READ(bmc, k_begin);
+    uint sc = S_READ(k_begin);
+    rc[0] = (LS > 1 && sgk > 0) ? SR[(size_t)(sgk - 1) * N + n0 + lane] : 0u;
+#pragma unroll
+    for (int b = 0; b < NBLK; ++b) rc[b + 1] = rc[b] + popcount(bmc[b]);
+    uint w0c = rc[0] >> 5, w2c = rc[2] >> 5;
+    uint3 q0c = GATHER_SIGNS_G(off, w0c), q2c = GATHER_SIGNS_G(off, w2c);
+    if (k_begin + KSTEP < k_end) BM_READ(bmn, k_begin + KSTEP);
+    float acc = 0.0f;
+    for (int k = k_begin; k < k_end; k += KSTEP) {
+#ifdef A2D
+        ushort ar[2 * NBLK];
+        intel_sub_group_2d_block_read_16b_4r16x2c((__global void *)Arow, 64, K / 32, 64, (int2)(0, k / 32), ar);
+#define AE(b, h) ar[(h) * NBLK + (b)]
+#else
+        const ushort8 ar = intel_sub_group_block_read_us8((const __global ushort *)(Arow + k));
+#define AE(b, h) ar[2 * (b) + (h)]
+#endif
+        uint rn[NBLK + 1], bmnn[NBLK], w0n = 0, w2n = 0, scn = 0;
+        uint3 q0n = 0, q2n = 0;
+        if (k + KSTEP < k_end) {
+            rn[0] = rc[NBLK];
+#pragma unroll
+            for (int b = 0; b < NBLK; ++b) rn[b + 1] = rn[b] + popcount(bmn[b]);
+            w0n = rn[0] >> 5;
+            w2n = rn[2] >> 5;
+            q0n = GATHER_SIGNS_G(off, w0n);
+            q2n = GATHER_SIGNS_G(off, w2n);
+            scn = S_READ(k + KSTEP);
+            if (k + 2 * KSTEP < k_end) BM_READ(bmnn, k + 2 * KSTEP);
+        }
+        float p = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NBLK; ++b) {
+            int8 b0, b1;
+            const uint sw = b < 2 ? sign_window(q0c, w0c, rc[b]) : sign_window(q2c, w2c, rc[b]);
+            unpack_block_gemv(lut, bmc[b], sw, &b0, &b1);
+            p = MAD(as_short(AE(b, 0)), b0, p);
+            p = MAD(as_short(AE(b, 1)), b1, p);
+        }
+#undef AE
+        acc = p * (TOF((ushort)sc) * CODE_SCALE) + acc;
+#pragma unroll
+        for (int b = 0; b < NBLK; ++b) {
+            bmc[b] = bmn[b];
+            bmn[b] = bmnn[b];
+        }
+#pragma unroll
+        for (int b = 0; b <= NBLK; ++b) rc[b] = rn[b];
+        w0c = w0n;
+        w2c = w2n;
+        q0c = q0n;
+        q2c = q2n;
+        sc = scn;
+    }
+    return acc;
+}
+#undef BM_READ
+#undef S_READ
+#else
 inline float bc_dot(__local const lut_t *lut, const __global dt *Arow, const __global uint *B,
         const __global dt *S, const __global uint *SR, int N, int K, int n0, int sgk) {
     const int lane = get_sub_group_local_id();
@@ -75,6 +149,7 @@ inline float bc_dot(__local const lut_t *lut, const __global dt *Arow, const __g
     }
     return acc;
 }
+#endif
 
 #ifdef GU2
 // gate and up in one k loop: two independent load -> rank -> gather -> lookup chains per step, one A read

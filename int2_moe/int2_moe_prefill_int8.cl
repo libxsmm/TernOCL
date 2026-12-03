@@ -22,6 +22,14 @@
 #define NUM_EXPERTS 128
 #endif
 #define ROWS_PER_TILE (MT_M * WG_M)
+// Y16: down writes Y in DT (half the Y traffic of fp32), combine accumulates in fp32
+#ifdef Y16
+#define YT dt
+#define YTOF(y) TOF(y)
+#else
+#define YT float
+#define YTOF(y) (y)
+#endif
 
 #if !defined(TERNOCL_SELECT_KERNELS) || defined(TERNOCL_KERNEL_INT2_MOE_ROUTE)
 __kernel void int2_moe_route(const __global int *ids, __global int *meta, __global int *perm,
@@ -176,7 +184,7 @@ __kernel void int2_moe_gemm_mt_i8(const __global int *meta, const __global dt *A
 #endif
 
 #if !defined(TERNOCL_SELECT_KERNELS) || defined(TERNOCL_KERNEL_INT2_MOE_COMBINE)
-__kernel void int2_moe_combine(const __global float *Y, const __global int *inv, const __global dt *RW,
+__kernel void int2_moe_combine(const __global YT *Y, const __global int *inv, const __global dt *RW,
         __global dt *O, int N) {
     const int n = get_global_id(0);
     const int t = get_global_id(1);
@@ -184,7 +192,7 @@ __kernel void int2_moe_combine(const __global float *Y, const __global int *inv,
     float s = 0.0f;
     for (int j = 0; j < TOPK; ++j) {
         const int g = t * TOPK + j;
-        s += TOF(RW[g]) * Y[(size_t)inv[g] * N + n];
+        s += TOF(RW[g]) * YTOF(Y[(size_t)inv[g] * N + n]);
     }
     O[(size_t)t * N + n] = TO_DT(s);
 }

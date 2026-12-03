@@ -5,6 +5,7 @@
 //
 //   make && cd build && ./int1_moe_prefill_ocl --t 1024 --tile 32,32,2,4
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -46,6 +47,7 @@ static std::string read_file(const std::string &p) {
 
 int main(int argc, char **argv) {
     int T = 1024, E = 128, TOPK = 8, H = 2048, I = 768, sets = 8, iters = 10, check = 4;
+    bool y16 = false;  // Y (down output) in DT instead of fp32
     Tile tile;
     std::string dir = ".", xopts;
     for (int i = 1; i < argc; ++i) {
@@ -64,6 +66,7 @@ int main(int argc, char **argv) {
             std::istringstream in(next());
             in >> tile.mt_m >> c >> tile.mt_n >> c >> tile.wg_m >> c >> tile.wg_n;
         } else if (a == "--dir") dir = next();
+        else if (a == "--y16") y16 = true;
         else if (a == "--opts") xopts = " " + next();
         else {
             std::cerr << "usage: " << argv[0]
@@ -111,7 +114,7 @@ int main(int argc, char **argv) {
         }
         return prog;
     };
-    cl_program p_up = build(""), p_gate = build(" -DPOSTOP=1"), p_down = build(" -DOUT_F32");
+    cl_program p_up = build(""), p_gate = build(" -DPOSTOP=1"), p_down = build(y16 ? " -DY16" : " -DOUT_F32");
     auto kern = [&](cl_program p, const char *n) {
         cl_kernel k = clCreateKernel(p, n, &err);
         CL_CHECK(err);
@@ -228,9 +231,13 @@ int main(int argc, char **argv) {
               << max_err << " (max |ref| " << max_ref << ", rel " << rel << ") " << (rel < 1e-2 ? "PASS" : "FAIL")
               << std::fixed << "\n";
 
-    for (int w = 0; w < 10; ++w)
+    // warm up for WARM_MS of back-to-back layers: the GPU clock ramps slowly after the idle host setup
+    const double warm_ms = std::getenv("WARM_MS") ? std::atof(std::getenv("WARM_MS")) : 1000.0;
+    for (const auto w0 = std::chrono::steady_clock::now();
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < warm_ms;) {
         for (int l = 0; l < sets; ++l) run_layer(l, nullptr);
-    CL_CHECK(clFinish(q));
+        CL_CHECK(clFinish(q));
+    }
     const std::vector<const char *> names = {"route", "gather", "up", "gate", "down", "combine"};
     const int n_ev = (int)names.size();
     std::vector<std::vector<double>> t(n_ev);
