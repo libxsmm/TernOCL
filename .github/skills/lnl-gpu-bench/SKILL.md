@@ -35,6 +35,10 @@ description: 'Benchmark TernOCL OpenCL kernels (GEMV, MoE decode/prefill, BITCOS
   (sourced files like common.sh and the binaries/kernels are read at run time).
 * Reorder the queue with `scontrol update jobid=<id> nice=100` (lowers that job's priority).
 * `sbatch: error: Batch script is empty!` right after creating the script: resubmit.
+* **Compare variants only within one job, alternating** (`moe_final.sh`): back-to-back sweeps drain the
+  package power budget, and between jobs the same kernel drifts 5-10%. Use sweeps only to pick tiles.
+* **Warm up >= 1 s** (`WARM_MS`, default 1000 in the MoE drivers): after the idle host setup the GPU clock
+  ramps slowly; ALU-bound kernels (BITCOS) read 10-15% slow with a short warm-up, DRAM-bound int2 does not.
 
 ## Scripts (tools/lnl)
 
@@ -44,6 +48,7 @@ description: 'Benchmark TernOCL OpenCL kernels (GEMV, MoE decode/prefill, BITCOS
 | `moe_decode.sh` | MoE decode tile sweep + paced re-measure, `VARIANTS="name:bin@args,comma=space ..."`, `T=` |
 | `moe_prefill.sh` | MoE prefill (T=1024) tile sweep + re-measure, same variant syntax |
 | `moe_smoke.sh` | one correctness/timing run per MoE driver |
+| `moe_final.sh` | final A/B: fixed tiles in the args (`,` = space, `+` = comma), ROUNDS alternating rounds, median; `MODE=decode|prefill` |
 
 Submit: `VARIANTS=... sbatch -J name -o /data/nfs_home/egeorgan/ternocl_tune_moe/runs/%x_%j.out tools/lnl/<script>`.
 
@@ -51,4 +56,7 @@ Submit: `VARIANTS=... sbatch -J name -o /data/nfs_home/egeorgan/ternocl_tune_moe
 
 * GEMV 32768 x 16384 M=1: int2 upcvt 1.37-1.39 ms (103 GB/s, 96% roof), int2 x int8 1.35 ms (105 GB/s, 98%),
   BITCOS wls (`-DLUT_T`, 32:1) 1.19 ms (z=0.30) .. 1.10 ms (z=0.50), x1.17-1.26 over int2 upcvt, 93-97% roof.
-* MoE decode Qwen3-30B-A3B (E=128, top-8, H=2048, I=768), T=1: int2 upcvt layer 106.7 us (94 GB/s, 88% roof).
+* MoE decode Qwen3-30B-A3B (E=128, top-8, H=2048, I=768), T=1, layer: int2 upcvt 106.6 us (94 GB/s, 88% roof),
+  int2 x int8 99.2 us (95%), BITCOS wls 98.0 (z=0.30) .. 93.5 us (z=0.50) (81-86%), int1 59.2 us (84%).
+* MoE prefill T=1024 (`--y16`): int2 upcvt 5.54 ms, int2 x int8 upfront 4.03 ms, int1 4.27 ms, BITCOS
+  fp16 7.2 ms, BITCOS -> int2 + int8 6.57 ms (decode-bound).
