@@ -55,7 +55,9 @@ int main() {
         const cl_uint n_per = (cl_uint)(bytes / (G * 16));
         const int nbuf = std::max<int>(4, (int)(2048 / mb));  // >= 2 GiB walked per pass
         std::vector<cl_mem> b(nbuf);
-        std::vector<char> init(bytes, 1);
+        // random fill: Xe3 compresses constant buffers (reads ~3.7x over the DRAM spec)
+        std::vector<char> init(bytes);
+        for (size_t i = 0, s = 12345; i < bytes; ++i) init[i] = (char)((s = s * 6364136223846793005ull + 1) >> 56);
         for (auto &x : b) {
             x = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, bytes, init.data(), &err);
             CK(err);
