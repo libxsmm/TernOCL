@@ -115,9 +115,11 @@ inline double bitcos_zero_density(const Bitcos &b) {
 
 // Sign-interleaved variant (not xetla's format; the kernels' -DSIGN_IL): within each
 // 16-column tile, sign word j of column n sits at tile_base + 16*j + n%16 (columns
-// padded to the tile's longest stream, plus 2 rows for the 3-word window), and
+// padded to the tile's longest stream, plus pad_rows rows for the 3-word window), and
 // offsets[n] = tile_base + n%16. Bitmap and slice ranks are unchanged.
-inline Bitcos bitcos_interleave_signs(const Bitcos &b) {
+// pad_rows = 0: the window rows past a tile only feed sign bits that are never consumed, so they may be
+// the next tile's words; the buffer then ends with 3 rows (48 words) of tail instead.
+inline Bitcos bitcos_interleave_signs(const Bitcos &b, int pad_rows = 2) {
     const size_t bw = b.bitmap_words(), N = (size_t)b.N;
     const uint32_t *off = b.buf.data() + b.offsets_base();
     const size_t total = b.buf.size() - kBitcosPad - b.signs_base();
@@ -126,12 +128,12 @@ inline Bitcos bitcos_interleave_signs(const Bitcos &b) {
     for (size_t t = 0; t < N / 16; ++t) {
         size_t w = 0;
         for (size_t l = 0; l < 16; ++l) w = std::max(w, nwords(16 * t + l));
-        base[t + 1] = base[t] + 16 * (w + 2);
+        base[t + 1] = base[t] + 16 * (w + pad_rows);
     }
     Bitcos r;
     r.K = b.K;
     r.N = b.N;
-    r.buf.assign(bw + N + base[N / 16] + kBitcosPad, 0);
+    r.buf.assign(bw + N + base[N / 16] + kBitcosPad + (pad_rows ? 0 : 48), 0);
     std::copy(b.buf.begin(), b.buf.begin() + bw, r.buf.begin());
     uint32_t *roff = r.buf.data() + bw, *rs = r.buf.data() + r.signs_base();
     const uint32_t *s = b.buf.data() + b.signs_base();

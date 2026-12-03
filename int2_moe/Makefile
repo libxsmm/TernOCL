@@ -9,7 +9,7 @@ LDFLAGS   = -L$(ONEAPI)/lib -lOpenCL
 BUILD  = build
 TARGET = $(BUILD)/int2_moe_ocl
 
-all: $(TARGET) $(BUILD)/int2_moe_prefill_ocl $(BUILD)/int2_moe_prefill.cl $(BUILD)/int2_moe_prefill_int8.cl $(BUILD)/int2_int8_dpas.cl $(BUILD)/int2_moe.cl $(BUILD)/int2_fp16_upcvt.cl $(BUILD)/epilogue.clh
+all: $(TARGET) $(BUILD)/int2_moe_prefill_ocl $(BUILD)/int2_moe_prefill.cl $(BUILD)/int2_moe_prefill_int8.cl $(BUILD)/int2_int8_dpas.cl $(BUILD)/int2_moe.cl $(BUILD)/int2_moe_i8.cl $(BUILD)/int2_fp16_upcvt.cl $(BUILD)/epilogue.clh
 
 $(TARGET): main.cpp ../common/dt16.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
@@ -28,6 +28,9 @@ $(BUILD)/int2_int8_dpas.cl: ../int2_via_int2_x_int8_dpas/int2_int8_dpas.cl | $(B
 
 # the kernels include the unchanged dense int2 source and its epilogue header
 $(BUILD)/int2_moe.cl: int2_moe.cl | $(BUILD)
+	cp $< $@
+
+$(BUILD)/int2_moe_i8.cl: int2_moe_i8.cl | $(BUILD)
 	cp $< $@
 
 $(BUILD)/int2_fp16_upcvt.cl: ../int2_fp16_upcvt/int2_fp16_upcvt.cl | $(BUILD)

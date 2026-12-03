@@ -347,8 +347,13 @@ int main(int argc, char **argv) {
         total += m;
         std::cout << names[k] << " " << m << " us  ";
     }
+    std::vector<int> uniq(ids);
+    std::sort(uniq.begin(), uniq.end());
+    const double ne = (double)(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
+    const double wbytes = ne * 3.0 * ((double)H * I / 4 + (double)H / kGS * I * 2);
     const double flops = 2.0 * G * (2.0 * H * I + (double)I * H);
     std::cout << "| layer " << total << " us, " << flops / (total * 1e-6) / 1e12 << " TFLOPS, x48 = " << 48 * total / 1e3
-              << " ms\n";
+              << " ms | weights " << ne << " experts " << wbytes / (1 << 20) << " MiB, " << wbytes / (total * 1e-6) / 1e9
+              << " GB/s\n";
     return 0;
 }

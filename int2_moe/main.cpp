@@ -90,7 +90,7 @@ static void fill_proj(Proj &p, std::mt19937 &rng) {
 
 int main(int argc, char **argv) {
     int T = 1, E = 128, TOPK = 8, H = 2048, I = 768, sets = 48, iters = 20;
-    bool fused = false, distinct = false;
+    bool fused = false, distinct = false, int8 = false;
     Tile gu, dn;
     dn.ls = 6;
     std::string dir = ".";
@@ -109,10 +109,11 @@ int main(int argc, char **argv) {
         else if (a == "--dir") dir = next();
         else if (a == "--fused") fused = true;
         else if (a == "--distinct") distinct = true;
+        else if (a == "--int8") int8 = true;
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--t T] [--e E] [--topk K] [--h H] [--i I] [--sets S] [--iters N]"
-                         " [--gu nsg,ls,u] [--dn nsg,ls,u] [--dir kernel_dir] [--fused]\n";
+                         " [--gu nsg,ls,u] [--dn nsg,ls,u] [--dir kernel_dir] [--fused] [--int8]\n";
             return 1;
         }
     }
@@ -137,9 +138,9 @@ int main(int argc, char **argv) {
     cl_command_queue q = clCreateCommandQueueWithProperties(ctx, dev, qp, &err);
     CL_CHECK(err);
     std::cout << "Device: " << name << "\nProblem: T=" << T << " E=" << E << " topk=" << TOPK << " H=" << H
-              << " I=" << I << " sets=" << sets << "\nTiles: gate_up " << gu.str() << ", down " << dn.str() << "\n";
+              << " I=" << I << " sets=" << sets << (int8 ? " int2 x int8 DPAS" : "") << "\nTiles: gate_up " << gu.str() << ", down " << dn.str() << "\n";
 
-    const std::string src = read_file(dir + "/int2_moe.cl");
+    const std::string src = read_file(dir + (int8 ? "/int2_moe_i8.cl" : "/int2_moe.cl"));
     auto build = [&](const Tile &t) {
         const char *p = src.c_str();
         cl_program prog = clCreateProgramWithSource(ctx, 1, &p, nullptr, &err);
@@ -157,13 +158,14 @@ int main(int argc, char **argv) {
         return prog;
     };
     cl_program pgu = build(gu), pdn = build(dn);
-    cl_kernel k_gu = clCreateKernel(pgu, "int2_moe_gate_up", &err);
+    const std::string kp = int8 ? "int2_moe_i8_" : "int2_moe_";
+    cl_kernel k_gu = clCreateKernel(pgu, (kp + "gate_up").c_str(), &err);
     CL_CHECK(err);
-    cl_kernel k_dn = clCreateKernel(pdn, "int2_moe_down", &err);
+    cl_kernel k_dn = clCreateKernel(pdn, (kp + "down").c_str(), &err);
     CL_CHECK(err);
-    cl_kernel k_rd = clCreateKernel(pdn, "int2_moe_reduce", &err);
+    cl_kernel k_rd = clCreateKernel(pdn, (kp + "reduce").c_str(), &err);
     CL_CHECK(err);
-    cl_kernel k_ds = clCreateKernel(pdn, "int2_moe_down_sum", &err);
+    cl_kernel k_ds = clCreateKernel(pdn, (kp + "down_sum").c_str(), &err);
     CL_CHECK(err);
 
     // layers of weights: random data for layer 0 (kept for the reference), the
@@ -290,8 +292,9 @@ int main(int argc, char **argv) {
         }
     }
     const double rel = max_err / std::max(max_ref, 1e-30);
+    const double tol = int8 ? 5e-2 : 1e-2;  // int8 activations: per-128 quantization error
     std::cout << "check: max_abs_err " << std::scientific << std::setprecision(3) << max_err << " (max |ref| "
-              << max_ref << ", rel " << rel << ") " << (rel < 1e-2 ? "PASS" : "FAIL") << std::fixed << "\n";
+              << max_ref << ", rel " << rel << ") " << (rel < tol ? "PASS" : "FAIL") << std::fixed << "\n";
 
     // timing: every iteration walks all layers once, after enough warm-up for the
     // GPU clocks to ramp (the host-side setup leaves it idle; 10 cold iterations read ~1.7x slow)
