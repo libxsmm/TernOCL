@@ -9,7 +9,7 @@ LDFLAGS   = -L$(ONEAPI)/lib -lOpenCL -fopenmp
 BUILD  = build
 TARGET = $(BUILD)/int2_int8_dpas_ocl
 
-all: $(TARGET) $(BUILD)/int2_int8_dpas.cl $(BUILD)/epilogue.clh
+all: $(TARGET) $(BUILD)/int2_int8_dpas.cl $(BUILD)/epilogue.clh $(BUILD)/e4m3.clh
 
 $(TARGET): main.cpp ../common/dt16.hpp ../common/epilogue.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
@@ -18,7 +18,7 @@ $(TARGET): main.cpp ../common/dt16.hpp ../common/epilogue.hpp | $(BUILD)
 $(BUILD)/int2_int8_dpas.cl: int2_int8_dpas.cl | $(BUILD)
 	cp $< $@
 
-$(BUILD)/epilogue.clh: ../common/epilogue.clh | $(BUILD)
+$(BUILD)/%.clh: ../common/%.clh | $(BUILD)
 	cp $< $@
 
 $(BUILD):

@@ -35,6 +35,7 @@
 #include "epilogue.hpp"
 
 static constexpr int kGS = 128;
+static double g_warm_ms = 1000.0;
 
 #define CL_CHECK(x)                                                         \
     do {                                                                    \
@@ -306,7 +307,12 @@ static void run(RunConfig cfg) {
 
     double dev_ns = 0.0, host_ms = 0.0;
     int timed = 0;
-    for (int it = 0; it < sets + cfg.iters; ++it) {
+    // BKM: warm up in rounds over all sets for >= g_warm_ms before timing
+    const auto w0 = std::chrono::steady_clock::now();
+    int warm = sets;
+    for (int it = 0; it < warm + cfg.iters; ++it) {
+        if (it == warm && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < g_warm_ms)
+            warm += sets;
         const int s = it % sets;
         CL_CHECK(clSetKernelArg(kern, 0, sizeof(cl_mem), &dA[s]));
         CL_CHECK(clSetKernelArg(kern, 1, sizeof(cl_mem), &dB[s]));
@@ -322,7 +328,7 @@ static void run(RunConfig cfg) {
         CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &e));
         CL_CHECK(clWaitForEvents(1, &e));
         auto t1 = std::chrono::high_resolution_clock::now();
-        if (it >= sets) {
+        if (it >= warm) {
             cl_ulong st, en;
             CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_START, sizeof st, &st, nullptr));
             CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_END, sizeof en, &en, nullptr));
@@ -399,6 +405,7 @@ int main(int argc, char **argv) {
         else if (a == "--iters" && i + 1 < argc) cfg.iters = ival(i);
         else if (a == "--sets" && i + 1 < argc) cfg.num_sets = ival(i);
         else if (a == "--weights-gib" && i + 1 < argc) cfg.weights_gib = std::atof(argv[++i]);
+        else if (a == "--warm-ms" && i + 1 < argc) g_warm_ms = std::atof(argv[++i]);
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sgm" && i + 1 < argc) cfg.sgm = ival(i);

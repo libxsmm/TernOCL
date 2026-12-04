@@ -29,6 +29,7 @@
 #include "epilogue.hpp"
 
 static constexpr int kGS = 128;
+static double g_warm_ms = 1000.0;
 
 #define CL_CHECK(x)                                                         \
     do {                                                                    \
@@ -46,6 +47,7 @@ struct RunConfig {
     int num_sets = 0;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0, u = 0;  // 0 = default dispatch
+    int mt_m = 0, mt_n = 32, wg_m = 4, wg_n = 4;  // mt_m > 0: int2_fp8s_upcvt_gemm_mt
     std::string cl_path;
     std::string extra_opts;
     bool print_build_log = false;
@@ -103,7 +105,7 @@ static void compute_gold(const dt16 *A, const uint32_t *B, const uint8_t *S,
                     int bv = code_to_value(code);
                     if (bv) partial += tof(A[(size_t)i * K + ik]) * (float)bv;
                 }
-                acc += partial * e4m3_to_f(S[(size_t)g * N + j]);
+                acc += partial * e4m3_to_f(S[((size_t)(g / 2) * N + j) * 2 + g % 2]);
             }
             C[(size_t)i * N + j] = acc;
         }
@@ -189,8 +191,12 @@ static void run(RunConfig cfg) {
     std::cout << "Device: " << name << "\n"
               << "Problem: M=" << M << " N=" << N << " K=" << K << " scale_gs=" << kGS
               << " dtype=fp16 scales=e4m3 epilogue=" << cfg.epi.name() << "\n"
-              << "Tile: sg_m=" << cfg.sgm << " wg_n=" << 16 * cfg.nsg << " (nsg=" << cfg.nsg
-              << ") ls=" << cfg.ls << " u=" << cfg.u << "\n";
+              << "Tile: ";
+    if (cfg.mt_m)
+        std::cout << "mt " << cfg.mt_m << "x" << cfg.mt_n << " wg " << cfg.wg_m << "x" << cfg.wg_n << "\n";
+    else
+        std::cout << "sg_m=" << cfg.sgm << " wg_n=" << 16 * cfg.nsg << " (nsg=" << cfg.nsg
+                  << ") ls=" << cfg.ls << " u=" << cfg.u << "\n";
 
     std::string src = read_file(cfg.cl_path);
     const char *srcp = src.c_str();
@@ -200,6 +206,9 @@ static void run(RunConfig cfg) {
             + " -DNSG_N=" + std::to_string(cfg.nsg) + " -DLS=" + std::to_string(cfg.ls)
             + " -DU=" + std::to_string(cfg.u) + cfg.epi.opts() + " -I "
             + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1) + ". " + cfg.extra_opts;
+    if (cfg.mt_m)
+        opts += " -DMT_M=" + std::to_string(cfg.mt_m) + " -DMT_N=" + std::to_string(cfg.mt_n) + " -DWG_M="
+                + std::to_string(cfg.wg_m) + " -DWG_N=" + std::to_string(cfg.wg_n) + " -cl-intel-256-GRF-per-thread";
     err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS || cfg.print_build_log) {
         size_t len = 0;
@@ -209,13 +218,13 @@ static void run(RunConfig cfg) {
         std::cout << "Build options: " << opts << "\nBuild log:\n" << log << "\n";
         CL_CHECK(err);
     }
-    cl_kernel kern = clCreateKernel(prog, "int2_fp8s_upcvt_gemv", &err);
+    cl_kernel kern = clCreateKernel(prog, cfg.mt_m ? "int2_fp8s_upcvt_gemm_mt" : "int2_fp8s_upcvt_gemv", &err);
     CL_CHECK(err);
 
     const Epilogue &ep = cfg.epi;
     const size_t os = ep.out_size();
     const size_t size_a = (size_t)M * K, size_b = (size_t)(K / 16) * N;
-    const size_t size_c = (size_t)M * N, size_s = (size_t)(K / kGS) * N;
+    const size_t size_c = (size_t)M * N, size_s = (size_t)((K / kGS + 1) / 2) * N * 2;
     const double bytes_set = size_a * 2.0 + size_b * 4.0 + size_c * (double)os + size_s
             + (ep.needs_other() ? size_c * 2.0 : 0.0) + (ep.needs_bias() ? N * (double)os : 0.0);
     const double wbytes_set = size_b * 4.0 + size_s;
@@ -291,12 +300,23 @@ static void run(RunConfig cfg) {
     const size_t wg_n = 16 * cfg.nsg;
     size_t local[2] = {wg_n * cfg.ls, 1};
     size_t global[2] = {((N + wg_n - 1) / wg_n) * local[0], (size_t)((M + cfg.sgm - 1) / cfg.sgm)};
+    if (cfg.mt_m) {
+        const size_t tn = (size_t)cfg.mt_n * cfg.wg_n, tm = (size_t)cfg.mt_m * cfg.wg_m;
+        local[0] = 16 * cfg.wg_m * cfg.wg_n;
+        global[0] = (N + tn - 1) / tn * local[0];
+        global[1] = (M + tm - 1) / tm;
+    }
     std::cout << "Global: {" << global[0] << ", " << global[1] << "} Local: {" << local[0]
               << ", " << local[1] << "}\n";
 
     double dev_ns = 0.0, host_ms = 0.0;
     int timed = 0;
-    for (int it = 0; it < sets + cfg.iters; ++it) {
+    // BKM: warm up in rounds over all sets for >= g_warm_ms before timing
+    const auto w0 = std::chrono::steady_clock::now();
+    int warm = sets;
+    for (int it = 0; it < warm + cfg.iters; ++it) {
+        if (it == warm && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < g_warm_ms)
+            warm += sets;
         const int s = it % sets;
         CL_CHECK(clSetKernelArg(kern, 0, sizeof(cl_mem), &dA[s]));
         CL_CHECK(clSetKernelArg(kern, 1, sizeof(cl_mem), &dB[s]));
@@ -312,7 +332,7 @@ static void run(RunConfig cfg) {
         CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &e));
         CL_CHECK(clWaitForEvents(1, &e));
         auto t1 = std::chrono::high_resolution_clock::now();
-        if (it >= sets) {
+        if (it >= warm) {
             cl_ulong st, en;
             CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_START, sizeof st, &st, nullptr));
             CL_CHECK(clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_END, sizeof en, &en, nullptr));
@@ -384,6 +404,7 @@ int main(int argc, char **argv) {
         else if (a == "--iters" && i + 1 < argc) cfg.iters = ival(i);
         else if (a == "--sets" && i + 1 < argc) cfg.num_sets = ival(i);
         else if (a == "--weights-gib" && i + 1 < argc) cfg.weights_gib = std::atof(argv[++i]);
+        else if (a == "--warm-ms" && i + 1 < argc) g_warm_ms = std::atof(argv[++i]);
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sgm" && i + 1 < argc) cfg.sgm = ival(i);
@@ -391,6 +412,10 @@ int main(int argc, char **argv) {
         else if (a == "--wgn" && i + 1 < argc) cfg.nsg = ival(i) / 16;
         else if (a == "--ls" && i + 1 < argc) cfg.ls = ival(i);
         else if (a == "--u" && i + 1 < argc) cfg.u = ival(i);
+        else if (a == "--mt-m" && i + 1 < argc) cfg.mt_m = ival(i);
+        else if (a == "--mt-n" && i + 1 < argc) cfg.mt_n = ival(i);
+        else if (a == "--wg-m" && i + 1 < argc) cfg.wg_m = ival(i);
+        else if (a == "--wg-n" && i + 1 < argc) cfg.wg_n = ival(i);
         else if (a == "--cl" && i + 1 < argc) cfg.cl_path = argv[++i];
         else if (a == "--opts" && i + 1 < argc) cfg.extra_opts = argv[++i];
         else if (a == "--postop" && i + 1 < argc) {
@@ -403,6 +428,7 @@ int main(int argc, char **argv) {
             std::cout << "Usage: " << argv[0]
                       << " [--m M] [--n N] [--k K] [--iters N] [--no-validate] [--distinct-sets]\n"
                          "       [--sets N | --weights-gib G] [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L] [--u U]\n"
+                         "       [--mt-m MT_M (> 0: prefill GEMM) --mt-n 32 --wg-m 4 --wg-n 4]\n"
                          "       [--cl file.cl] [--opts \"-D... -cl-...\"] [--build-log]\n"
                          "       [--postop 0|1|2|3|4] [--out-f32]\n";
             return a == "-h" || a == "--help" ? 0 : 1;

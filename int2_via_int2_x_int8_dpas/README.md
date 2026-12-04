@@ -14,7 +14,7 @@ never unpacked: the DPAS consumes the 2-bit codes natively (s8 x s2,
 | --- | --- | --- |
 | A | DT | `[M, K]` row-major |
 | B | uint32 | `[K/16, N]`: 2-bit two's-complement codes of K rows `16kp..16kp+15` of column n |
-| SB | DT | `[K/128, N]` |
+| SB | DT, or E4M3 with `--fp8s` | `[K/128, N]`; E4M3: step pairs `[ceil(K/256), N, 2]` ([../common/e4m3.clh](../common/e4m3.clh)) |
 | SA | DT | `[K/128, LDSA(M)]`, `LDSA(M) = (M + 31) & ~31` (written by the pre-kernel) |
 | C | DT, or fp32 with `--out-f32` | `[M, N]` |
 
@@ -50,6 +50,19 @@ always include the pre-kernel.
   * Memory: 2D block I/O throughout, so ragged tiles are zero-filled and
     clipped.
   * Registers: 256 GRF; default tile 8x128, WG 8x2.
+  * The NB column-block DPAS chains of a row block are interleaved explicitly (IGC otherwise may
+    issue each 4-deep chain back to back).
+* **E4M3 scales (`--fp8s`, `-DFP8S`):** SB converted to fp32 once per column and 128-K step
+  (the 2^8 of the conversion folded into the per-row 1 / SA in the GEMM).
+
+**Panther Lake (Xe3) notes, 2026-12-04:**
+* Use `--qmode 0` (upfront int8 A): GEMV at the DRAM limit, M = 8 at 86-99% of the read
+  roofline, GEMM 1.5-1.9x faster than qmode 1 (which re-quantizes A in every tile).
+* GEMM tile 32 x 32 in WG 4 x 4: no spills. 32 x 64 / 2 x 2 spills 3.7 KB and is 15% slower;
+  with it, a few extra scale ALU ops shuffled the spill traffic and cost 0.5 ms.
+* The GEMM loop is ALU-bound (int32 -> fp32 rescale per 128-K step and output element), so
+  E4M3 scales cost 1-6% there; in the GEMV they are 1-3% faster (fewer bytes).
+* Results: [../docs/ptl_xe3_results.md](../docs/ptl_xe3_results.md).
 
 ## Driver ([main.cpp](main.cpp))
 
@@ -57,6 +70,7 @@ always include the pre-kernel.
 make CXX=g++
 ./build/int2_int8_dpas_ocl --m 1 --k 5120 --n 34816 --qmode 1
 ./build/int2_int8_dpas_ocl --m 1024 --k 17408 --n 5120 --qmode 0 --dtype bf16
+./build/int2_int8_dpas_ocl --m 1024 --k 17408 --n 5120 --qmode 0 --fp8s --mt-m 32 --mt-n 32 --wg-m 4 --wg-n 4
 ./build/int2_int8_dpas_ocl --m 1 --k 5120 --n 14336 --postop 3 --out-f32
 ```
 

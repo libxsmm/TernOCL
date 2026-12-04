@@ -1,6 +1,6 @@
 # int2_fp8s_upcvt
 
-int2 weight GEMV with **E4M3 (FP8) scales** for Xe3 (Panther Lake), fp16
+int2 weight GEMV and large-M GEMM with **E4M3 (FP8) scales** for Xe3 (Panther Lake), fp16
 activations and fp16 DPAS. It is a standalone variant of
 [../int2_fp16_upcvt](../int2_fp16_upcvt) (same work split and tile knobs),
 kept separate so that the XeTLA-compatible kernel stays unchanged.
@@ -11,11 +11,28 @@ kept separate so that the XeTLA-compatible kernel stays unchanged.
 | --- | --- | --- |
 | A | fp16 | `[M, K]` row-major |
 | B | ushort | `[K/8, N]`, sign / nonzero bit planes (see [Weight layout](#weight-layout)) |
-| S | E4M3 | `[K/128, N]` |
+| S | E4M3 | step pairs `[ceil(K/256), N, 2]` ([../common/e4m3.clh](../common/e4m3.clh)) |
 | C | fp16, or fp32 with `--out-f32` | `[M, N]` |
 
 Codes are `{0, +1, -1}`. N must be a multiple of 16 and at least 32 (the 2D
 block read of B needs a 64 B row), K a multiple of 128; any M works.
+
+**Scale layout.** The scales of two consecutive 128-K steps of a column are adjacent
+(byte `(k/256 * N + n) * 2 + k/128 % 2`), so one 16-bit read per column, the same message
+as fp16 scales, serves two steps. A 1-byte sub-group read per step made the compute-bound
+GEMM 1.6x slower (7.25 vs 4.51 ms at M = 1024, 17408 x 5120); with the pair layout it is at
+parity. All E4M3-scale kernels of the repo share this layout.
+
+## Kernels
+
+| kernel | M | B register build | default |
+| --- | --- | --- | --- |
+| `int2_fp8s_upcvt_gemv` | 1-8 | FP8-domain decode (`dq_fp8`, below) | `-DGEMV_SEL`: scale upconverted to fp16, predicated `sel` decode |
+| `int2_fp8s_upcvt_gemm_mt` | large | scale upconverted to fp16 once per column and step, `sel` decode (`dq_sel`) | `-DGEMM_F8DQ`: FP8-domain decode |
+
+The GEMM tile loop is int2_fp16_upcvt_gemm_mt's (`--mt-m --mt-n --wg-m --wg-n`, best
+32 x 32 in 4 x 4 here). `dq_sel` is int2_fp16_upcvt's `dq_word` (two `and.nz` flags, two
+`sel` per register) with the bit masks of the repacked planes.
 
 ## Dequantization ([int2_fp8s_upcvt.cl](int2_fp8s_upcvt.cl))
 
@@ -39,8 +56,8 @@ FP8 domain and converted to fp16 at the end:
   `bfn`, byte copy, 2 `fcvt`. Against the 4-instruction predicated `sel` of
   int2_fp16_upcvt this is 1.37x faster in isolation (bit-exact, dequant-only
   microbenchmark on the Panther Lake iGPU, device 0xb08f, 80 EUs).
-* **Scale:** one byte per (128-group, column), read with a sub-group block read
-  and replicated into both bytes of the 16-bit channel.
+* **Scale:** one byte per (128-group, column) from the step-pair layout,
+  replicated into both bytes of the 16-bit channel.
 
 ## Weight layout
 
@@ -71,6 +88,7 @@ need the same offline repack and E4M3 scales.
 make CXX=g++
 ./build/int2_fp8s_upcvt_ocl --m 1 --k 17408 --n 5120              # GEMV, validated
 ./build/int2_fp8s_upcvt_ocl --m 1 --k 5120 --n 34816 --postop 1   # fused SwiGLU gate
+./build/int2_fp8s_upcvt_ocl --m 1024 --k 17408 --n 5120 --mt-m 32 --mt-n 32 --wg-m 4 --wg-n 4 --sets 12   # GEMM
 bash validate.sh .                                                # tiles, ragged M, epilogues
 PACE=12 bash bench.sh results.txt                                  # vs int2_fp16_upcvt, same tiles
 ```
@@ -79,8 +97,8 @@ Same methodology as int2_fp16_upcvt: >= 2 GiB of rotating weights, device-event
 timing, fp32 host gold per 128-group (E4M3 scales decoded exactly), pass rule of
 `xetla_buff_cmp` (ulp 64 / abs 8, rel 1e-3). Flags: `--m --n --k --iters
 --no-validate --distinct-sets --sets --weights-gib --sgm --wgn|--nsg --ls --u
---postop 0..4 --out-f32 --cl --opts --build-log`. Default tiles are the
-int2_fp16_upcvt M = 1 table, so both kernels compare at equal tiles.
+--postop 0..4 --out-f32 --mt-m --mt-n --wg-m --wg-n --warm-ms --cl --opts --build-log`.
+Default GEMV tiles are the int2_fp16_upcvt M = 1 table, so both kernels compare at equal tiles.
 
 ## Results (Panther Lake iGPU 0xb08f, Core Ultra 5 338H, 2x DDR5-5600, fp16, M = 1)
 
@@ -102,5 +120,12 @@ before each run, host pinned to E-core 4, median. Measured read roofline: 77 GB/
 | 27B lm_head | 5120 x 248320 | 4.203 | 4.107 | x1.023 |
 
 The GEMV is DRAM-bound in both variants (about 80 GB/s on the large shapes), so
-the gain is the smaller scale traffic (about 3% fewer bytes); the faster
-dequant pays off where it is not hidden by DRAM (larger M, prefill).
+the gain is the smaller scale traffic (about 3% fewer bytes). (This table predates the
+step-pair scale layout; the 2026-12-04 runs in
+[../docs/ptl_xe3_results.md](../docs/ptl_xe3_results.md) agree within noise.)
+
+**Prefill.** The FP8-domain decode does not pay off in the GEMM: the `sel` decode is only 4
+instructions per register and the GEMM is DPAS-bound, so `-DGEMM_F8DQ` measured 6.87 vs
+4.52 ms (M = 1024, 17408 x 5120). With the default upconverted-scale `sel` path the E4M3 GEMM
+matches fp16 scales: 40.4-41.8 TFLOPS on the four 27B shapes (fp16 scales 40.1-42.4); see
+[../docs/ptl_xe3_results.md](../docs/ptl_xe3_results.md).

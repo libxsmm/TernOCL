@@ -50,6 +50,16 @@ typedef ushort dt;  // raw DT bits
 
 #include "epilogue.clh"
 
+// -DFP8S: SB is E4M3 in the step-pair layout of common/e4m3.clh, converted to fp32 per column and step
+#ifdef FP8S
+#include "e4m3.clh"
+typedef uchar sbt;
+#define SB_ROW(s) e4m3_to_float(e4m3_byte(SB, N, n0, (s)))
+#else
+typedef dt sbt;
+#define SB_ROW(s) TOF(intel_sub_group_block_read_us((const __global ushort *)(SB + (size_t)(s) * N + n0)))
+#endif
+
 #ifndef QMODE
 #define QMODE 1
 #endif
@@ -212,7 +222,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
 __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
         const __global dt *SA, const __global uint *B,
-        const __global dt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
+        const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
     const int sgn = sg % NSG_N;
@@ -237,8 +247,7 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
             for (int u = 0; u < U; ++u) {
                 intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)B, N * 4,
                         K / 16, N * 4, (int2)(n0, (s + u) * 8), w[u]);
-                sb[u] = TOF(intel_sub_group_block_read_us(
-                        (const __global ushort *)(SB + (size_t)(s + u) * N + n0)));
+                sb[u] = SB_ROW(s + u);
                 load_a(A, Aq, SA, M, K, m0, s + u, aq[u], inv[u]);
             }
 #pragma unroll
@@ -250,8 +259,7 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
             float inv[SGM];
             intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)B, N * 4,
                     K / 16, N * 4, (int2)(n0, s * 8), w);
-            const float sb = TOF(intel_sub_group_block_read_us(
-                    (const __global ushort *)(SB + (size_t)s * N + n0)));
+            const float sb = SB_ROW(s);
             load_a(A, Aq, SA, M, K, m0, s, aq, inv);
             acc = step(acc, w, sb, aq, inv);
         }
@@ -315,7 +323,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
         const __global dt *SA, const __global uint *B,
-        const __global dt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
+        const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
     const int sg = get_sub_group_id();
     const int m0 = (get_group_id(1) * WG_M + sg / WG_N) * MT_M;
     const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
@@ -323,6 +331,30 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
     float8 acc[MB][NB];
     for (int i = 0; i < MB; ++i)
         for (int j = 0; j < NB; ++j) acc[i][j] = 0.0f;
+
+    // The int32 -> fp32 rescale makes this loop ALU-bound, so the scale path is kept minimal: one 2D read per
+    // step (prefetching the next row, 2D or 1D, measured slower), and for E4M3 the x 2^8 of the conversion
+    // folded into the per-row 1 / SA (fp16 4.37 / E4M3 4.81 ms before the fold, M=1024 17408x5120)
+#ifdef FP8S
+#define SB_ROWS ((K / GS + 1) / 2)
+#define SB_Y(s) ((s) / 2)
+#define SB_CVT(t, s) e4m3_to_float_div256(((uint)(t) >> (8 * ((s) & 1))) & 0xffu)
+#define INV_FOLD 256.0f
+#else
+#define SB_ROWS (K / GS)
+#define SB_Y(s) (s)
+#define SB_CVT(t, s) TOF(t)
+#define INV_FOLD 1.0f
+#endif
+#define LOAD_SB(t, s) \
+    for (int j = 0; j < NB; j += 2) { \
+        if (j + 1 < NB) \
+            intel_sub_group_2d_block_read_16b_1r16x2c((__global void *)SB, N * 2, SB_ROWS, N * 2, \
+                    (int2)(n0 + 16 * j, SB_Y(s)), &t[j]); \
+        else \
+            intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SB, N * 2, SB_ROWS, N * 2, \
+                    (int2)(n0 + 16 * j, SB_Y(s)), &t[j]); \
+    }
 
     for (int s = 0; s < K / GS; ++s) {
         uint w[NB][8];
@@ -332,15 +364,8 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
                     K / 16, N * 4, (int2)(n0 + 16 * j, s * 8), w[j]);
         {
             ushort t[NB];
-            for (int j = 0; j < NB; j += 2) {
-                if (j + 1 < NB)
-                    intel_sub_group_2d_block_read_16b_1r16x2c((__global void *)SB, N * 2,
-                            K / GS, N * 2, (int2)(n0 + 16 * j, s), &t[j]);
-                else
-                    intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SB, N * 2,
-                            K / GS, N * 2, (int2)(n0 + 16 * j, s), &t[j]);
-            }
-            for (int j = 0; j < NB; ++j) sb[j] = TOF(t[j]);
+            LOAD_SB(t, s)
+            for (int j = 0; j < NB; ++j) sb[j] = SB_CVT(t[j], s);
         }
 #pragma unroll
         for (int i = 0; i < MB; ++i) {
@@ -355,7 +380,7 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
             for (int c = 0; c < 4; ++c) aq[c] = as_short8(vload8(0, &t[c / 2][8 * (c % 2)]));
             const float sal = load_sa(SA, M, K, mr, s);
             // rows >= M get inf here, but their int32 dot is 0 and the store clips them
-            const float invl = native_recip(sal);
+            const float invl = native_recip(sal) * INV_FOLD;
             for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
 #else
             uint a[4][8];
@@ -364,15 +389,18 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
                         K * 2, (int2)(s * GS / 2 + 16 * c, mr), a[c]);
             const float sal = load_sa(SA, M, K, mr, s);
             for (int c = 0; c < 4; ++c) aq[c] = quant8x32(vload8(0, a[c]), sal);
-            const float invl = native_recip(sal);
+            const float invl = native_recip(sal) * INV_FOLD;
             for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
 #endif
+            // the NB column-block chains interleaved explicitly (c outer): IGC otherwise may issue each
+            // 4-deep chain back to back (FP8S build: 4.6 vs 3.7 ms)
+            int8 ia[NB];
+            for (int j = 0; j < NB; ++j) ia[j] = 0;
+            for (int c = 0; c < 4; ++c)
+                for (int j = 0; j < NB; ++j)
+                    ia[j] = intel_sub_group_i8_i2_matrix_mad_k32(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia[j]);
             for (int j = 0; j < NB; ++j) {
-                int8 ia = 0;
-                for (int c = 0; c < 4; ++c)
-                    ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c],
-                            (int2)(w[j][2 * c], w[j][2 * c + 1]), ia);
-                const float8 fi = convert_float8(ia);
+                const float8 fi = convert_float8(ia[j]);
                 for (int r = 0; r < 8; ++r) acc[i][j][r] += fi[r] * (sb[j] * inv[r]);
             }
         }

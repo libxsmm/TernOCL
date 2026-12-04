@@ -1,0 +1,64 @@
+// BITCOS (sign-interleaved, common/bitcos.hpp) -> int2 codes, one 128-K step of one 16-column block per call:
+// w[c] is the XeTLA int2 word of K rows 16c .. 16c+15 of the step (row 16c + j at bits 2j, +1 -> 1, -1 -> 3).
+// A 256-entry byte table maps (presence nibble, next four compact sign bits) to the four 2-bit codes of a
+// 4-row group (a pdep to 2-bit fields), so a 32-row block is 8 byte lookups.
+
+inline void build_lut8(__local uchar *lut) {
+    for (int idx = get_local_id(0); idx < 256; idx += get_local_size(0)) {
+        const uint m = (uint)idx >> 4, s = (uint)idx & 15u;
+        uint v = 0, r = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint p = (m >> i) & 1u;
+            v |= (p ? (((s >> r) & 1u) ? 3u : 1u) : 0u) << (2 * i);
+            r += p;
+        }
+        lut[(m << 4) | s] = (uchar)v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// sign window at bit `rank` from the words q gathered at word w0 (rank / 32 - w0 is 0 or 1)
+inline uint sign_win(uint3 q, uint w0, uint rank) {
+    const uint m = (rank >> 5) - w0;
+    const uint lo = m ? q.y : q.x, hi = m ? q.z : q.y;
+    const uint sh = rank & 31u;
+    return (lo >> sh) | ((hi << ((32u - sh) & 31u)) & (sh ? 0xffffffffu : 0u));
+}
+
+// word w of a column at o + 16 w: one base pointer, the other two words at immediate offsets
+inline uint3 gather3(const __global uint *signs, uint o, uint w) {
+    const __global uint *p = signs + (o + 16u * w);
+    return (uint3)(p[0], p[16], p[32]);
+}
+
+// 32-row block: bitmap word bmp, sign window w -> the two B words (rows 0-15, 16-31) of the k32 operand
+inline uint2 decode_block8(__local const uchar *lut, uint bmp, uint w) {
+    uint d[2] = {0u, 0u};
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint m = (bmp >> (4 * g)) & 15u;
+        d[g / 4] |= (uint)lut[(m << 4) | (w & 15u)] << (8 * (g % 4));
+        w >>= popcount(m);
+    }
+    return (uint2)(d[0], d[1]);
+}
+
+// 128-K step k of column block n0: bitmap, rank advance, two 3-word sign gathers, 4 blocks -> w[8]
+inline void decode_step8(__local const uchar *lut, const __global uint *B, const __global uint *signs,
+        uint off, uint *rank, int N, int K, int n0, int k, uint *w) {
+    uint bm[4];
+    intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, k / 32), bm);
+    uint r[5];
+    r[0] = *rank;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) r[b + 1] = r[b] + popcount(bm[b]);
+    *rank = r[4];
+    const uint w0 = r[0] >> 5, w2 = r[2] >> 5;
+    const uint3 q0 = gather3(signs, off, w0), q2 = gather3(signs, off, w2);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint2 c = decode_block8(lut, bm[b], b < 2 ? sign_win(q0, w0, r[b]) : sign_win(q2, w2, r[b]));
+        w[2 * b] = c.x;
+        w[2 * b + 1] = c.y;
+    }
+}

@@ -25,6 +25,25 @@ They need `N % 16 == 0` and `K % 128 == 0`, with scale group size 128.
 The BITCOS variant has a decode GEMV (M = 1..8) and an M-tiled GEMM (prefill, any M).
 The int1 variant has the same kernels and constraints as int2_fp16_upcvt.
 
+**Xe3 (Panther Lake iGPU) variants** with E4M3 (FP8) scales, a BITCOS prefill path and MoE blueprints
+(no XeTLA counterpart). BKM, machine limits and all results:
+[docs/ptl_xe3_results.md](docs/ptl_xe3_results.md).
+
+| variant | what |
+| --- | --- |
+| [int2_fp8s_upcvt](int2_fp8s_upcvt/) | int2 GEMV + GEMM, E4M3 scales (FP8-domain decode for the GEMV, upconverted scale for the GEMM) |
+| [int1_fp8s_upcvt](int1_fp8s_upcvt/) | int1 GEMV + GEMM, E4M3 scales |
+| [int2_via_int2_x_int8_dpas](int2_via_int2_x_int8_dpas/) `--fp8s` | the s8 x s2 path with E4M3 scales (fastest small-M and prefill path on Xe3) |
+| [bitcos_fp8s_upcvt](bitcos_fp8s_upcvt/) | BITCOS GEMV + fused GEMM, E4M3 scales, FP8 mask-LUT decode |
+| [bitcos_panel_f16](bitcos_panel_f16/) | BITCOS prefill: decode to L3-resident int2 panels, then fp16 DPAS (fp16 or E4M3 scales) |
+| [bitcos_via_int2_x_int8_dpas](bitcos_via_int2_x_int8_dpas/) | BITCOS GEMM on s8 x s2 DPAS, activations quantized upfront (prototype) |
+| [bitcos_fp8s_moe](bitcos_fp8s_moe/) | BITCOS MoE decode and prefill with E4M3 scales |
+| [int2_moe_fused](int2_moe_fused/) | MoE prefill blueprint: fused gate+up, combine in the down epilogue (x1.11-1.36) |
+| [bitcos_panel_moe](bitcos_panel_moe/) | MoE prefill with per-expert-group BITCOS panel decode (prototype) |
+| [tools/xe3_peak](tools/xe3_peak/), [tools/ptl/bench.sh](tools/ptl/bench.sh) | DPAS peak probe; pinned BKM measurement helper |
+
+E4M3 scales use one shared "step pair" layout, `[ceil(K/256), N, 2]` ([common/e4m3.clh](common/e4m3.clh)).
+
 ## Layout
 
 ```
@@ -155,6 +174,8 @@ int2 keeps XeTLA's weight layout and is bit-identical to the plugin kernel.
 The BITCOS reference is the paper's own XeTLA harness; see
 [bitcos_fp16_upcvt/](bitcos_fp16_upcvt/) for the per-shape table and the
 paper's zero-density GEMV sweep.
+
+Panther Lake iGPU (Xe3) results, BKM and lessons: [docs/ptl_xe3_results.md](docs/ptl_xe3_results.md).
 
 ## License
 

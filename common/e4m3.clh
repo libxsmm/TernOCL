@@ -1,0 +1,42 @@
+// E4M3 (FP8) scales for the fp16 upconvert paths.
+// Layout ("step pairs"): S [ceil(K/256), N, 2] bytes, scale (k/128, n) at byte (k/256 * N + n) * 2 + k/128 % 2,
+// so one 16-bit read per column gives the scales of two consecutive 128-K steps (a 1-byte read per step is
+// ~1.6x slower in the compute-bound GEMMs).
+
+// E4M3 -> fp16 bits, exact: the 7 magnitude bits at fp16's exponent / mantissa position are the value / 2^8
+inline ushort e4m3_to_hbits(uint b) {
+    return as_ushort(convert_half(convert_float(as_half((ushort)((b & 0x7fu) << 7))) * 256.0f))
+            | (ushort)((b & 0x80u) << 8);
+}
+
+// E4M3 -> fp32, exact: the fp16 with those bits (sign included) widened, times 2^8
+inline float e4m3_to_float(uint b) {
+    return convert_float(as_half((ushort)(((b & 0x7fu) << 7) | ((b & 0x80u) << 8)))) * 256.0f;
+}
+// the same / 2^8 (callers fold the 2^8 into another factor): one shift-or and one convert
+inline float e4m3_to_float_div256(uint b) {
+    return convert_float(as_half((ushort)(((b & 0x7fu) << 7) | ((b & 0x80u) << 8))));
+}
+
+// fp16 bits of the scale of 128-K step s for the 16 columns n0 .. n0 + 15 (lane l: column n0 + l)
+inline ushort e4m3_scale_h(const __global uchar *S, int N, int K, int n0, int s) {
+    ushort pr;
+    intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)S, N * 2, (K / 128 + 1) / 2, N * 2,
+            (int2)(n0, s / 2), &pr);
+    return e4m3_to_hbits((s & 1) ? pr >> 8 : pr & 0xffu);
+}
+
+// raw E4M3 byte of step s, column n0 + lane: 2D read (GEMM tiles, zero past N) / 1D block read (GEMV, n0 < N)
+inline uint e4m3_byte_2d(const __global uchar *S, int N, int K, int n0, int s) {
+    ushort pr;
+    intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)S, N * 2, (K / 128 + 1) / 2, N * 2,
+            (int2)(n0, s / 2), &pr);
+    return (s & 1) ? pr >> 8 : pr & 0xffu;
+}
+inline uint e4m3_byte(const __global uchar *S, int N, int n0, int s) {
+    const uint pr = intel_sub_group_block_read_us((const __global ushort *)S + (size_t)(s / 2) * N + n0);
+    return (s & 1) ? pr >> 8 : pr & 0xffu;
+}
+
+// bytes of one [K, N] scale matrix in this layout (expert stride)
+#define E4M3_S_BYTES(K, N) ((size_t)(((K) / 128 + 1) / 2) * (N) * 2)

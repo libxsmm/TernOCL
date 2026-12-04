@@ -40,6 +40,7 @@
 #include "dt16.hpp"
 #include "epilogue.hpp"
 static constexpr int kGS = 128;
+static double g_warm_ms = 1000.0;
 
 #define CL_CHECK(x)                                                         \
     do {                                                                    \
@@ -56,7 +57,7 @@ static float g_offgrid = 0.0f;  // --offgrid: A placed this many LSB off the int
 struct RunConfig {
     int m = 1, n = 4096, k = 4096, iters = 50;
     int qmode = 1;  // 0 upfront int8 A, 1 xetla scheme (scale pre-kernel, quantize in GEMM)
-    bool validate = true, distinct_sets = false;
+    bool validate = true, distinct_sets = false, fp8s = false;
     int num_sets = 0;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0, u = 0;  // GEMV kernel, 0 = default
@@ -207,7 +208,7 @@ static void run(RunConfig cfg) {
     cl_program prog = clCreateProgramWithSource(ctx, 1, &srcp, nullptr, &err);
     CL_CHECK(err);
     std::string opts = std::string("-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt")
-            + (dt_is_bf16() ? " -DBF16" : "") + " -DQMODE="
+            + (dt_is_bf16() ? " -DBF16" : "") + (cfg.fp8s ? " -DFP8S" : "") + " -DQMODE="
             + std::to_string(cfg.qmode) + (cfg.qmode == 0 ? " -DWRITE_Q" : "") + " -DSGM="
             + std::to_string(cfg.sgm) + " -DNSG_N=" + std::to_string(cfg.nsg) + " -DLS="
             + std::to_string(cfg.ls) + " -DU=" + std::to_string(cfg.u) + " -DMT_M="
@@ -231,12 +232,15 @@ static void run(RunConfig cfg) {
 
     const size_t size_a = (size_t)M * K, size_b = (size_t)(K / 16) * N;
     const size_t size_c = (size_t)M * N, size_sb = (size_t)(K / kGS) * N;
+    // --fp8s: E4M3 step pairs [ceil(K/256), N, 2] on the device; SB keeps their exact DT values for the gold
+    const size_t size_s8 = (size_t)((K / kGS + 1) / 2) * N * 2, sb_dev = cfg.fp8s ? size_s8 : size_sb * 2;
+    std::vector<uint8_t> S8(cfg.fp8s ? size_s8 : 0);
     const size_t size_sa = (size_t)(K / kGS) * ldsa(M);
     const Epilogue &ep = cfg.epi;
     const size_t os = ep.out_size();
-    const double bytes_set = size_a * 3.0 + size_b * 4.0 + size_c * (double)os + (size_sb + size_sa) * 2.0
+    const double bytes_set = size_a * 3.0 + size_b * 4.0 + size_c * (double)os + sb_dev + size_sa * 2.0
             + (ep.needs_other() ? size_c * 2.0 : 0.0) + (ep.needs_bias() ? N * (double)os : 0.0);
-    const double wbytes_set = size_b * 4.0 + size_sb * 2.0;
+    const double wbytes_set = size_b * 4.0 + sb_dev;
     int sets = cfg.num_sets > 0 ? cfg.num_sets
                                 : std::max(1, (int)std::ceil(cfg.weights_gib * (1 << 30) / wbytes_set));
     std::cout << "Per-set bytes: " << bytes_set / (1 << 20) << " MiB (weights " << wbytes_set / (1 << 20)
@@ -258,6 +262,14 @@ static void run(RunConfig cfg) {
             B[i] = lo | (hi << 1);  // codes {0, 1, 3}
         }
         for (size_t i = 0; i < size_sb; ++i) SB[i] = fromf(rnd_f(0.0f, 15.0f) + 0.75f);
+        if (cfg.fp8s)
+            for (size_t g = 0; g < (size_t)(K / kGS); ++g)
+                for (size_t n = 0; n < (size_t)N; ++n) {
+                    // positive E4M3 codes 0x30..0x57: 0.5 .. 15
+                    const uint8_t b = (uint8_t)(0x30 + rnd_u32() % 0x28);
+                    S8[((g / 2) * N + n) * 2 + g % 2] = b;
+                    SB[g * N + n] = fromf(std::ldexp(1.0f + (b & 7) / 8.0f, ((b >> 3) & 15) - 7));
+                }
         // fake-quantize A (RTE, as xetla), then recompute SA from the result
         compute_scale_a(A.data(), SA.data(), M, K);
 #pragma omp parallel for
@@ -307,7 +319,8 @@ static void run(RunConfig cfg) {
         CL_CHECK(err);
         dB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_b * 4, B.data(), &err);
         CL_CHECK(err);
-        dSB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_sb * 2, SB.data(), &err);
+        dSB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sb_dev,
+                cfg.fp8s ? (void *)S8.data() : (void *)SB.data(), &err);
         CL_CHECK(err);
         // SA / Aq are produced on the device (garbage-filled so a missing
         // write cannot pass validation)
@@ -339,7 +352,12 @@ static void run(RunConfig cfg) {
 
     double gemm_ns = 0.0, pre_ns = 0.0, host_ms = 0.0;
     int timed = 0;
-    for (int it = 0; it < sets + cfg.iters; ++it) {
+    // BKM: warm up in rounds over all sets for >= g_warm_ms before timing
+    const auto w0 = std::chrono::steady_clock::now();
+    int warm = sets;
+    for (int it = 0; it < warm + cfg.iters; ++it) {
+        if (it == warm && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < g_warm_ms)
+            warm += sets;
         const int s = it % sets;
         cl_event eq, e;
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -359,7 +377,7 @@ static void run(RunConfig cfg) {
         CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &e));
         CL_CHECK(clWaitForEvents(1, &e));
         auto t1 = std::chrono::high_resolution_clock::now();
-        if (it >= sets) {
+        if (it >= warm) {
             gemm_ns += ev_ns(e);
             pre_ns += ev_ns(eq);
             host_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -455,6 +473,7 @@ int main(int argc, char **argv) {
         else if (a == "--iters" && i + 1 < argc) cfg.iters = ival(i);
         else if (a == "--sets" && i + 1 < argc) cfg.num_sets = ival(i);
         else if (a == "--weights-gib" && i + 1 < argc) cfg.weights_gib = std::atof(argv[++i]);
+        else if (a == "--warm-ms" && i + 1 < argc) g_warm_ms = std::atof(argv[++i]);
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sgm" && i + 1 < argc) cfg.sgm = ival(i);
@@ -469,6 +488,7 @@ int main(int argc, char **argv) {
         else if (a == "--cl" && i + 1 < argc) cfg.cl_path = argv[++i];
         else if (a == "--opts" && i + 1 < argc) cfg.extra_opts = argv[++i];
         else if (a == "--offgrid" && i + 1 < argc) g_offgrid = std::atof(argv[++i]);
+        else if (a == "--fp8s") cfg.fp8s = true;
         else if (a == "--build-log") cfg.print_build_log = true;
         else {
             std::cout << "Usage: " << argv[0]

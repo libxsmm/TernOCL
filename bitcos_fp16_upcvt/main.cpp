@@ -32,6 +32,7 @@
 #include "epilogue.hpp"
 
 static constexpr int kGS = 128;
+static double g_warm_ms = 1000.0;
 
 #define CL_CHECK(x)                                                         \
     do {                                                                    \
@@ -281,7 +282,12 @@ static void run(RunConfig cfg) {
         ++timed;
         tr.emplace_back(w, (double)(en - st) / 1e6);
     };
-    for (int it = 0; it < sets + cfg.iters; ++it) {
+    // BKM: warm up in rounds over all sets for >= g_warm_ms before timing
+    const auto w0 = std::chrono::steady_clock::now();
+    int warm = sets;
+    for (int it = 0; it < warm + cfg.iters; ++it) {
+        if (it == warm && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < g_warm_ms)
+            warm += sets;
         const int s = it % sets;
         const cl_mem args[7] = {dA[s], dB[s], dS[s], dSR[s], dC[s], dO[s], dBias[s]};
         for (int a = 0; a < 7; ++a) CL_CHECK(clSetKernelArg(kern, a, sizeof(cl_mem), &args[a]));
@@ -297,7 +303,7 @@ static void run(RunConfig cfg) {
         }
         CL_CHECK(clWaitForEvents(1, &e));
         auto t1 = std::chrono::high_resolution_clock::now();
-        if (it >= sets) {
+        if (it >= warm) {
             account(e, s, wall());
             host_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         }
@@ -386,6 +392,7 @@ int main(int argc, char **argv) {
         else if (a == "--iters" && i + 1 < argc) cfg.iters = ival(i);
         else if (a == "--sets" && i + 1 < argc) cfg.num_sets = ival(i);
         else if (a == "--weights-gib" && i + 1 < argc) cfg.weights_gib = std::atof(argv[++i]);
+        else if (a == "--warm-ms" && i + 1 < argc) g_warm_ms = std::atof(argv[++i]);
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--int-apply") cfg.int_apply = true;
