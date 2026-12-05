@@ -15,6 +15,21 @@ z is the zero fraction of the ternary weights (z = 0.375: 1.76 b/w measured). Sc
 [../common/e4m3.clh](../common/e4m3.clh), one per 128 weights. `-DSCALE_MUL` (default 1) applies a per-tensor power of
 two to the fp32 result, so scales below the E4M3 normal range can be stored shifted up.
 
+## Which path to use (Panther Lake, E = 288, top-8, H = 4096, I = 2048)
+
+| layer type | T | path | flags |
+| --- | --- | --- | --- |
+| any | 1-8 (decode) | decode GEMVs | int1 gate/up: `--gu 2,8,1 --dn 2,1,2`; BITCOS gate/up: `--gu 2,4,1 --dn 1,1,1` |
+| binary gate/up, ternary down | 512-8192 | fused prefill (default) | T = 512: `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4`; T >= 2048: `--tile-gu 32,16,1,2 --tile-dn 32,32,1,4` |
+| all-ternary | < 2048 | fused prefill (default) | `--gu-fmt bitcos --tile-gu 16,32,1,4 --tile-dn 16,32,1,4` |
+| all-ternary | >= 2048 | BITCOS -> int2 shared per work-group, s8 x s2 DPAS, fp16 down rows + combine | `--gu-fmt bitcos --pf-kernel i8wg --down-y --tile-gu 16,32,4,2 --tile-dn 16,64,4,2` |
+
+The all-ternary large-T path ([bitcos_i8_moe_wg.cl](bitcos_i8_moe_wg.cl)) quantizes activations to int8 per (row,
+128-group). It is 1.2-1.3x faster than the fused kernel from T = 2048: 40.2 vs 49.8 ms at 2048, 69.2 vs 87.4 at 4096,
+131.3 vs 168.3 at 8192. Its error against the fp64 reference is about 1.5e-2 (fp16 paths: 3e-4). The driver does
+not switch paths by T; pass the flags above. Details and the variants that did not pay are under "Large-T BITCOS
+prefill" below.
+
 ## Kernels
 
 **Decode (T < 16)**: one row per (token, expert slot), one launch for all experts.
