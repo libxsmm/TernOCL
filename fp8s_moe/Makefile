@@ -8,9 +8,11 @@ LDFLAGS   = -L$(ONEAPI)/lib -lOpenCL -fopenmp
 BUILD  = build
 TARGET = $(BUILD)/fp8s_moe_ocl
 # kernels and everything they include, next to the binary (compiled at run time)
-KSRC = int1_fp8s_moe.cl bitcos_fp8s_moe_fused.cl ../bitcos_fp8s_moe/bitcos_fp8s_moe.cl \
+KSRC = int1_fp8s_moe.cl bitcos_fp8s_moe_fused.cl bitcos_panel_i8_moe.cl ../bitcos_fp8s_moe/bitcos_fp8s_moe.cl \
        ../bitcos_fp8s_upcvt/bitcos_fp8s_upcvt.cl ../int1_fp8s_upcvt/int1_fp8s_upcvt.cl \
-       ../common/moe_fp8s.clh ../common/moe_route.clh ../common/epilogue.clh ../common/e4m3.clh
+       ../int2_moe/int2_moe_prefill_int8.cl ../int2_via_int2_x_int8_dpas/int2_int8_dpas.cl \
+       ../common/moe_fp8s.clh ../common/moe_route.clh ../common/epilogue.clh ../common/e4m3.clh \
+       ../common/bitcos_decode8.clh
 KDST = $(addprefix $(BUILD)/,$(notdir $(KSRC)))
 
 all: $(TARGET) $(KDST)

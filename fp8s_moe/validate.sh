@@ -17,5 +17,6 @@ for f in int1 bitcos; do
   run --gu-fmt $f --t 64 --tile-gu 16,16,1,2 --tile-dn 16,32,1,2
   run --gu-fmt $f --t 512
   run --gu-fmt $f --t 300 --e 64 --h 2048 --i 768 --z 0.60
+  run --gu-fmt $f --t 512 --panel 4 --tile-gu 32,32,2,4 --tile-dn 32,32,2,4
 done
 exit $fail

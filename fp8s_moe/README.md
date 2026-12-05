@@ -91,3 +91,23 @@ TFLOPS = 2 T k 3 H I / time.
 * Prefill at T = 512 is still weight-bandwidth-bound (84-86%). At T = 2048 the BITCOS decode in the GEMM inner loop
   dominates. For all-ternary experts at large T, the 2-bit or L3-panel paths
   ([../int2_moe_fused](../int2_moe_fused), [../bitcos_panel_moe](../bitcos_panel_moe)) are the alternative.
+
+## Panel option (`--panel EG`, [bitcos_panel_i8_moe.cl](bitcos_panel_i8_moe.cl))
+
+Prefill alternative for the BITCOS projections: per group of EG experts, `bitcos_moe_to_int2` decodes the BITCOS
+weights into an int2 panel meant to stay in L3, then `bitcos_pmoe_gemm_i8` runs the native s8 x s2 DPAS on it with
+activations quantized to int8 upfront (`quant_a`, `int2_moe_gather_q`, `int2_moe_combine` of
+[../int2_moe](../int2_moe)). With `--gu-fmt int1` only down uses the panel. Checked against the fp64 reference with
+a 5e-2 gate (int8 activations).
+
+Measured against the fused kernels (EG = 4, the best group size: 8 MiB of int2), block time and effective TFLOPS:
+
+| T | all BITCOS, fused | all BITCOS, panel | int1 + BITCOS down, fused | int1 + panel down |
+| --- | --- | --- | --- | --- |
+| 2048 | **50.1 ms**, 16.5 | 57.9 ms, 14.3 | **33.0 ms**, 25.0 | 41.4 ms, 19.9 |
+| 4096 | **87.5 ms**, 18.8 | 90.2 ms, 18.3 | **60.7 ms**, 27.2 | 72.6 ms, 22.7 |
+| 8192 | 168.1 ms, 19.6 | **155.6 ms**, 21.2 | **118.9 ms**, 27.7 | 133.9 ms, 24.6 |
+
+The decode pass costs 7.6-16 ms per projection at any T: it reads the BITCOS weights and writes the int2 panel
+at about DRAM speed. That outweighs the faster s8 x s2 GEMMs up to T = 4096. The panel only pays for all-ternary
+experts at T >= 8192 (+8%). Groups of 1-2 experts launch too many small GEMMs, and 8 experts fall out of L3.
