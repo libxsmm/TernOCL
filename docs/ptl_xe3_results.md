@@ -142,9 +142,27 @@ Other MoE notes:
 - BITCOS E4M3 MoE ([bitcos_fp8s_moe](../bitcos_fp8s_moe)): decode 125 us/layer (fp16 wls 117 us),
   prefill 5.45 ms at T = 1024.
 
+## MoE with compact formats per projection (E = 288, top-8, H = 4096, I = 2048)
+
+[fp8s_moe](../fp8s_moe): binary gate/up as native 1-bit masks (1.06 b/w), ternary projections as BITCOS (z = 0.375:
+1.76 b/w), E4M3 scales, decode GEMVs and the fused prefill (gate+up in one GEMM, combine in down's epilogue).
+Tuned tiles and the full table in its README. Effective TFLOPS = 2 T k 3 H I / time.
+
+| T | int1 gate/up + BITCOS down | BITCOS gate/up + down |
+| --- | --- | --- |
+| 1 | 416 us, 98.6% roofline | 572 us, 97.1% |
+| 8 | 3267 us, 91.6% | 4358 us, 92.2% |
+| 512 | 17.5 ms, 11.8 TFLOPS, 84.3% roofline | 23.2 ms, 8.9 TFLOPS, 85.5% |
+| 2048 | 33.1 ms, 24.9 TFLOPS, 44.6% | 49.5 ms, 16.7 TFLOPS, 40.0% |
+
+- Decode stays at 92-99% of the roofline: native 1-bit gate/up makes the block 1.37x faster than all-BITCOS.
+- Small batches give each expert about T k / E rows (14 at T = 512): 16-32-row tiles, not 64.
+- At T = 2048 the BITCOS decode inside the GEMM is the limit (40-45% of the roofline).
+
 ## Open items
 
 * Item 4 of the plan: the FP8-domain decode against the `sel` decode at GEMV and M = 8 (int2_fp8s_upcvt
   default GEMV vs `-DGEMV_SEL`).
 * int1 E4M3 at M = 8: load the scale a step ahead, or an int1 x int8 DPAS path.
-* MoE: E4M3 scales and BITCOS experts on the fused blueprint.
+* MoE: E4M3 scales and BITCOS experts on the fused blueprint (done for 1-bit and BITCOS in fp8s_moe). Next:
+  BITCOS prefill at large T (panel decode or s8 x s2), int1 x int8 DPAS for binary experts.

@@ -38,6 +38,7 @@ The int1 variant has the same kernels and constraints as int2_fp16_upcvt.
 | [bitcos_panel_f16](bitcos_panel_f16/) | BITCOS prefill: decode to L3-resident int2 panels, then fp16 DPAS (fp16 or E4M3 scales) |
 | [bitcos_via_int2_x_int8_dpas](bitcos_via_int2_x_int8_dpas/) | BITCOS GEMM on s8 x s2 DPAS, activations quantized upfront (prototype) |
 | [bitcos_fp8s_moe](bitcos_fp8s_moe/) | BITCOS MoE decode and prefill with E4M3 scales |
+| [fp8s_moe](fp8s_moe/) | MoE block on native 1-bit (binary) and BITCOS (ternary) experts, E4M3 scales: decode + fused prefill, per-projection format |
 | [int2_moe_fused](int2_moe_fused/) | MoE prefill blueprint: fused gate+up, combine in the down epilogue (x1.11-1.36) |
 | [bitcos_panel_moe](bitcos_panel_moe/) | MoE prefill with per-expert-group BITCOS panel decode (prototype) |
 | [tools/xe3_peak](tools/xe3_peak/), [tools/ptl/bench.sh](tools/ptl/bench.sh) | DPAS peak probe; pinned BKM measurement helper |
@@ -48,7 +49,8 @@ E4M3 scales use one shared "step pair" layout, `[ceil(K/256), N, 2]` ([common/e4
 
 ```
 common/            dt16.hpp (fp16/bf16 host helpers), epilogue.clh / epilogue.hpp (fused post-ops),
-                   bitcos.hpp (BITCOS packer, slice ranks, decoder)
+                   bitcos.hpp (BITCOS packer, slice ranks, decoder), e4m3.clh (E4M3 step-pair scales),
+                   moe_route.clh / moe_fp8s.clh (MoE routing, tile lookup, fused-prefill finalize)
 hadamard/          hadamard_fwht.cl: fused sign flip + blockwise (256-4096, -DHB) Walsh-Hadamard input
                    transform for rotated-basis checkpoints (Bonsai 2), fp16 or bf16
 int2_fp16_upcvt/   kernel, driver, Makefile, validate.sh, bench.sh, sweep_midm.sh (prompt-length M),

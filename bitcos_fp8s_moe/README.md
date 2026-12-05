@@ -10,6 +10,9 @@ host reference as [../bitcos_moe](../bitcos_moe); scales per expert in the step-
 | [bitcos_fp8s_moe.cl](bitcos_fp8s_moe.cl) (decode) | `bitcos_fp8s_moe_gate_up`, `_down`, `_reduce`, `_down_sum`: one launch covers every (token, expert) pair |
 | [bitcos_fp8s_moe_prefill.cl](bitcos_fp8s_moe_prefill.cl) (prefill) | `bitcos_fp8s_moe_gemm_mt`: grouped M-tiled GEMM over expert row tiles (routing from `../common/moe_route.clh`) |
 
+`-DSCALE_MUL=<float>` (default 1) multiplies the decode kernels' fp32 results by a per-tensor power of two. The
+fused prefill on these buffers is in [../fp8s_moe](../fp8s_moe).
+
 ```bash
 make CXX=g++ && cd build
 ./bitcos_fp8s_moe_ocl                                    # decode, host check

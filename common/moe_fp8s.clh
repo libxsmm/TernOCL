@@ -1,0 +1,54 @@
+// Shared pieces of the E4M3-scale MoE kernels of fp8s_moe/ (int1_fp8s_moe.cl, bitcos_fp8s_moe_fused.cl): the decode
+// work split, the K-slice reduction, and for the fused prefill (NUM_EXPERTS defined) the row-tile lookup and
+// fp8s_moe_finalize. Routing and gather come from moe_route.clh (included here for the prefill).
+//
+// Scales are E4M3 value x SCALE_MUL: a per-tensor power of two folded into the fp32 accumulator (one multiply per
+// output), so scales below the E4M3 normal range (2^-6) can be stored shifted up. Default 1.
+#ifndef SCALE_MUL
+#define SCALE_MUL 1.0f
+#endif
+
+#define FP8S_MOE_SPLIT                                                 \
+    const int lane = get_sub_group_local_id();                         \
+    const int sg = get_sub_group_id();                                 \
+    const int sgn = sg % NSG_N;                                        \
+    const int sgk = sg / NSG_N;                                        \
+    const int n0 = (get_group_id(0) * NSG_N + sgn) * 16;               \
+    const int nsteps = K / GS;                                         \
+    const int per = (nsteps + LS - 1) / LS;                            \
+    const int s_begin = sgk * per;                                     \
+    const int s_end = min(nsteps, s_begin + per);
+
+// sub-group sgk > 0 hands its partial to sgk == 0 through SLM; returns false on the others
+inline bool fp8s_moe_reduce_ls(__local float *red, float *acc, int sgk, int sgn, int lane) {
+#if LS > 1
+    if (sgk > 0) red[((sgk - 1) * NSG_N + sgn) * 16 + lane] = *acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sgk > 0) return false;
+    for (int j = 0; j < LS - 1; ++j) *acc += red[(j * NSG_N + sgn) * 16 + lane];
+#endif
+    return true;
+}
+
+#ifdef NUM_EXPERTS
+#define ROWS_PER_TILE (MT_M * WG_M)
+#include "moe_route.clh"
+
+// O = DT(O32), O32 = 0 for the next layer (O32 is the fp32 atomic target of the fused down + combine)
+__kernel void fp8s_moe_finalize(__global float *O32, __global dt *O) {
+    const size_t i = get_global_id(0);
+    O[i] = TO_DT(O32[i]);
+    O32[i] = 0.0f;
+}
+
+// row tile of this work-group: expert e, its sorted rows [row0, row0 + M), sub-group tile origin (m0, n0)
+#define FP8S_MOE_TILE                                                                  \
+    const int tile = get_group_id(1);                                                  \
+    if (tile >= meta[2 * NUM_EXPERTS + 1]) return;                                     \
+    const int e = moe_expert(meta, tile);                                              \
+    const int row0 = meta[e];                                                          \
+    const int M = meta[e + 1] - row0;                                                  \
+    const int sg = get_sub_group_id();                                                 \
+    const int m0 = ((tile - meta[NUM_EXPERTS + 1 + e]) * WG_M + sg / WG_N) * MT_M;     \
+    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+#endif

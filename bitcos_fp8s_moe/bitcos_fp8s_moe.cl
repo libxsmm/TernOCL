@@ -26,6 +26,10 @@
 #ifndef TOPK
 #define TOPK 8
 #endif
+// per-tensor power of two applied to the fp32 result (scales stored as E4M3 value / SCALE_MUL); 1 = none
+#ifndef SCALE_MUL
+#define SCALE_MUL 1.0f
+#endif
 
 // sum over this sub-group's K slice of A[0:K] . B[:, n0 + lane] (scaled); n0 < N
 inline float bc_dot(__local const uint *lut, const __global dt *Arow, const __global uint *B,
@@ -102,7 +106,8 @@ __kernel void bitcos_fp8s_moe_gate_up(const __global int *ids, const __global dt
     if (!bc_reduce_ls(red_u, &au, sgk, sgn, lane)) return;
 #endif
     if (n0 >= N) return;
-    H[(size_t)g * N + n0 + lane] = TO_DT(ag * sigmoid_x(ag) * au);
+    ag *= SCALE_MUL;
+    H[(size_t)g * N + n0 + lane] = TO_DT(ag * sigmoid_x(ag) * (au * SCALE_MUL));
 }
 #endif
 
@@ -124,7 +129,7 @@ __kernel void bitcos_fp8s_moe_down(const __global int *ids, const __global dt *H
     if (!bc_reduce_ls(red, &acc, sgk, sgn, lane)) return;
 #endif
     if (n0 >= N) return;
-    Y[(size_t)g * N + n0 + lane] = acc * TOF(RW[g]);
+    Y[(size_t)g * N + n0 + lane] = acc * (SCALE_MUL * TOF(RW[g]));
 }
 #endif
 
@@ -160,6 +165,6 @@ __kernel void bitcos_fp8s_moe_down_sum(const __global int *ids, const __global d
     if (!bc_reduce_ls(red, &acc, sgk, sgn, lane)) return;
 #endif
     if (n0 >= N) return;
-    Out[(size_t)t * N + n0 + lane] = TO_DT(acc);
+    Out[(size_t)t * N + n0 + lane] = TO_DT(acc * SCALE_MUL);
 }
 #endif

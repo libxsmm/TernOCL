@@ -1,0 +1,93 @@
+# fp8s_moe
+
+MoE experts with **E4M3 (FP8) scales** in compact formats for Xe3 (Panther Lake iGPU): binary gate/up as native
+1-bit masks, ternary projections as BITCOS. Each projection keeps its own format; nothing is expanded to 2 bits.
+One routed MoE block (gate, up, SiLU, down, routing-weighted sum over the top-k) per call, fp16 activations, fp32
+accumulation.
+
+| projection | format | bits/weight incl. scales | kernel file |
+| --- | --- | --- | --- |
+| gate/up, binary `{-1, +1}` | 1-bit select masks ([../int1_fp8s_upcvt](../int1_fp8s_upcvt) layout) | 1.0625 | [int1_fp8s_moe.cl](int1_fp8s_moe.cl) |
+| gate/up, ternary | BITCOS, sign-interleaved ([../bitcos_fp8s_moe](../bitcos_fp8s_moe) layout) | 1 + (1 - z) + 0.0625, plus pad and slice ranks | [bitcos_fp8s_moe_fused.cl](bitcos_fp8s_moe_fused.cl) |
+| down, ternary | BITCOS | same | [bitcos_fp8s_moe_fused.cl](bitcos_fp8s_moe_fused.cl) |
+
+z is the zero fraction of the ternary weights (z = 0.375: 1.76 b/w measured). Scales use the step-pair layout of
+[../common/e4m3.clh](../common/e4m3.clh), one per 128 weights. `-DSCALE_MUL` (default 1) applies a per-tensor power of
+two to the fp32 result, so scales below the E4M3 normal range can be stored shifted up.
+
+## Kernels
+
+**Decode (T < 16)**: one row per (token, expert slot), one launch for all experts.
+
+| kernel | does |
+| --- | --- |
+| `int1_fp8s_moe_gate_up` / `bitcos_fp8s_moe_gate_up` | `H[g] = silu(x . gate_e) * (x . up_e)`, gate and up share the activation loads |
+| `bitcos_fp8s_moe_down` + `bitcos_fp8s_moe_reduce` | `Y[g] = rw[g] * (H[g] . down_e)`, then the top-k sum per token |
+| `bitcos_fp8s_moe_down_sum` | the same in one launch (a work-group walks the top-k experts of a token) |
+
+Tiles `nsg,ls,u`: sub-groups along N, sub-groups splitting K (reduced in SLM), k-steps of loads in flight (int1).
+
+**Prefill (T >= 16)**: the fused blueprint of [../int2_moe_fused](../int2_moe_fused) on these formats.
+
+| kernel | does |
+| --- | --- |
+| `moe_route`, `moe_gather` ([../common/moe_route.clh](../common/moe_route.clh)) | rows grouped by expert, row-tile table, expert-sorted activations |
+| `int1_fp8s_moe_gate_up_fused` / `bitcos_fp8s_moe_gate_up_fused` | gate and up from one A tile, SiLU * up in the epilogue |
+| `bitcos_fp8s_moe_down_combine` | down with the routing weight and the top-k sum in the epilogue (fp32 atomics): no Y buffer, no combine pass |
+| `fp8s_moe_finalize` ([../common/moe_fp8s.clh](../common/moe_fp8s.clh)) | output cast, re-zeroes the fp32 accumulator for the next call |
+
+Tiles `mt_m,mt_n,wg_m,wg_n`: sub-group tile and work-group shape. gate_up and down may differ but must share the
+row tile `mt_m * wg_m`.
+
+## Build, validate, run
+
+```bash
+make CXX=g++
+./validate.sh                       # 12 configurations vs fp64 host reference, with negative controls
+./bench.sh                          # tuned tiles below, T = 1, 2, 4, 8, 512, 2048, both gate/up formats
+./sweep.sh decode 1 int1            # tile sweeps: decode|prefill, T, int1|bitcos [extra args]
+cd build && ./fp8s_moe_ocl --t 512 --gu-fmt int1 --pin-cpu 4 --peak 79.5
+```
+
+Driver options: `--t --e --topk --h --i` (shape, default E = 288, top-8, H = 4096, I = 2048), `--z`, `--gu-fmt
+int1|bitcos`, `--path auto|decode|prefill`, `--gu/--dn nsg,ls,u`, `--down-sum`, `--tile-gu/--tile-dn
+mt_m,mt_n,wg_m,wg_n`, `--routes` (rotating routing sets, default 16), `--iters`, `--warm-ms`, `--check` (tokens checked
+against the fp64 reference), `--no-neg`, `--peak` (GB/s for the % column), `--pin-cpu`.
+
+Every run checks the output of routing set 0 against an fp64 host reference (relative error gate 1e-2) and runs a
+negative control (the up scales on gate must fail the check) before timing. The process exits non-zero on failure.
+
+## Tuned tiles (Panther Lake, E = 288, top-8, H = 4096, I = 2048, z = 0.375)
+
+| case | gate/up int1 | gate/up BITCOS |
+| --- | --- | --- |
+| decode (T = 1..8) | `--gu 2,8,1 --dn 2,1,2` | `--gu 2,4,1 --dn 1,1,1` |
+| prefill T = 512 | `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4` | `--tile-gu 16,32,1,4 --tile-dn 16,32,1,4` |
+| prefill T = 2048 | `--tile-gu 32,16,1,2 --tile-dn 32,32,1,4` | `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4` |
+
+At T = 512 an expert gets about 14 rows on average, so 16- and 32-row tiles beat 64 (64-row tiles are 2-5x slower).
+
+## Results
+
+`./bench.sh`: BKM of [../docs/ptl_xe3_results.md](../docs/ptl_xe3_results.md) (threads pinned to one core after
+setup, 10 s between runs, 1 s warm-up over 16 rotating routing sets, device events, block = first kernel start to last
+kernel end). Bytes are the weights of the distinct experts each call touches. Read roofline 79.5 GB/s. Effective
+TFLOPS = 2 T k 3 H I / time.
+
+| T | int1 gate/up + BITCOS down | % roofline | BITCOS gate/up + down | % roofline |
+| --- | --- | --- | --- | --- |
+| 1 | 416 us | 98.6% | 572 us | 97.1% |
+| 2 | 833 us | 97.0% | 1127 us | 97.0% |
+| 4 | 1635 us | 96.8% | 2217 us | 96.5% |
+| 8 | 3267 us | 91.6% | 4358 us | 92.2% |
+
+| T | int1 gate/up + BITCOS down | TFLOPS | % roofline | BITCOS gate/up + down | TFLOPS | % roofline |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 | 17.5 ms | 11.8 | 84.3% | 23.2 ms | 8.9 | 85.5% |
+| 2048 | 33.1 ms | 24.9 | 44.6% | 49.5 ms | 16.7 | 40.0% |
+
+* Decode runs at 92-99% of the read roofline, so time follows bytes: the int1 configuration is 1.37x faster than
+  all-BITCOS because gate and up are 1.06 instead of about 1.75 bits per weight.
+* Prefill at T = 512 is still weight-bandwidth-bound (84-86%). At T = 2048 the BITCOS decode in the GEMM inner loop
+  dominates. For all-ternary experts at large T, the 2-bit or L3-panel paths
+  ([../int2_moe_fused](../int2_moe_fused), [../bitcos_panel_moe](../bitcos_panel_moe)) are the alternative.
