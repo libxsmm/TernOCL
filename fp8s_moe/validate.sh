@@ -18,5 +18,9 @@ for f in int1 bitcos; do
   run --gu-fmt $f --t 512
   run --gu-fmt $f --t 300 --e 64 --h 2048 --i 768 --z 0.60
   run --gu-fmt $f --t 512 --panel 4 --tile-gu 32,32,2,4 --tile-dn 32,32,2,4
+  run --gu-fmt $f --t 512 --pf-kernel wg --tile-gu 32,16,2,2 --tile-dn 32,32,2,2
+  run --gu-fmt $f --t 512 --pf-kernel wg --rank-tab --tile-gu 32,16,2,2 --tile-dn 32,32,2,2
+  run --gu-fmt $f --t 512 --pf-kernel i8wg --tile-gu 32,16,2,4 --tile-dn 32,32,2,2
+  run --gu-fmt $f --t 700 --pf-kernel i8wg --down-y --tile-gu 16,32,4,2 --tile-dn 16,64,4,2
 done
 exit $fail

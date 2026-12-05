@@ -111,3 +111,38 @@ Measured against the fused kernels (EG = 4, the best group size: 8 MiB of int2),
 The decode pass costs 7.6-16 ms per projection at any T: it reads the BITCOS weights and writes the int2 panel
 at about DRAM speed. That outweighs the faster s8 x s2 GEMMs up to T = 4096. The panel only pays for all-ternary
 experts at T >= 8192 (+8%). Groups of 1-2 experts launch too many small GEMMs, and 8 experts fall out of L3.
+
+## Large-T BITCOS prefill (`--pf-kernel wg|i8wg`, `--rank-tab`, `--down-y`)
+
+At T >= 2048 the fused BITCOS prefill is decode-bound: the same GEMM with the 1-bit decode runs gate+up at 37.9
+TFLOPS, with the BITCOS decode at 17.5. Variants, all keeping BITCOS storage:
+
+| option | kernel file | what changes |
+| --- | --- | --- |
+| `--pf-kernel wg` | [bitcos_fp8s_moe_wg.cl](bitcos_fp8s_moe_wg.cl) | each 64-K step decoded once per work-group into SLM (double-buffered), shared by the WG_M sub-groups; A loaded per K16 chunk (64-row tiles compile without spills) |
+| `--rank-tab` (with `wg`) | same | per-step sign ranks read from a ushort table `[E][K/64, N]` instead of the running popcount |
+| `--pf-kernel i8wg` | [bitcos_i8_moe_wg.cl](bitcos_i8_moe_wg.cl) | BITCOS decoded straight to int2 codes (byte LUT) into SLM, shared by the work-group, native s8 x s2 DPAS on int8 activations (quantized upfront) |
+| `--down-y` (with `i8wg`) | same | down writes fp16 rows plus a top-k combine pass instead of fp32 atomics |
+
+T = 2048, all-ternary, gate_up / down / block (fused: 32,16,1,4 / 32,32,1,4):
+
+| variant | gate_up | down | block |
+| --- | --- | --- | --- |
+| fused | 31.2 ms | 15.1 ms | 49.8 ms, 16.5 TFLOPS |
+| wg (best tile) | 39.6 | 21.9 | 65.0 |
+| wg + rank table | 42.5 | 24.0 | 69.9 |
+| wg, 64-row tiles | 121-151 | 27-131 | 151-286 |
+| i8wg | 25.0 | 15.1 | 43.5 |
+| **i8wg + down-y** (`--tile-gu 16,32,4,2 --tile-dn 16,64,4,2`) | **23.2** | **12.4 + 1.9 combine** | **40.2 ms, 20.5 TFLOPS** |
+
+All-ternary, fused vs i8wg + down-y: T = 512 23.3 vs 27.6 ms (keep fused), 2048 49.8 vs 40.2, 4096 87.4 vs 69.2,
+8192 168.3 vs 131.3 (25.1 TFLOPS). With int1 gate/up the fused path stays best (33.0 vs 34.6 ms at T = 2048).
+
+* Sharing the fp16 decode costs more than it saves. Each shared unit is 2 KB of SLM per 16 columns and 64 K, and
+  the per-step barrier keeps the sub-groups in lockstep. The int2 codes are 8x smaller, so sharing them pays.
+* The rank table removes a two-popcount dependency chain that was never the bottleneck, and it adds a load.
+* 64-row sub-group tiles spill in the fused kernel (22-81 spilled variables). Without spills (wg) they still issue
+  2-5x the sends per DPAS.
+* fp32 atomics limit the down + combine: 16384 x 4096 atomics at T = 2048. fp16 rows and a combine pass save 1-3 ms.
+* The int8 paths quantize activations per (row, 128-group): 1.3-1.6e-2 relative error against 3e-4 for the fp16
+  paths, checked with a 5e-2 gate.

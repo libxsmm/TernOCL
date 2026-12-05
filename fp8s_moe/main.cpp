@@ -102,6 +102,9 @@ int main(int argc, char **argv) {
     int gu[3] = {2, 8, 1}, dn[3] = {2, 1, 2}, tgu[4] = {32, 16, 1, 2}, tdn[4] = {32, 32, 1, 2};
     bool down_sum = false, neg = true;
     int panel = 0;  // prefill: BITCOS projections as int2 panels of this many experts + s8 x s2 DPAS (0 = fused)
+    std::string pfk = "fused";  // BITCOS prefill kernels: fused | wg (work-group-shared decode) | i8wg (+ s8 x s2)
+    bool rank_tab = false;       // wg: per-step sign ranks from a table instead of the running popcount
+    bool down_y = false;         // i8wg: down writes Y (fp16 sorted rows) + a combine kernel instead of fp32 atomics
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&] { return std::string(argv[++i]); };
@@ -127,12 +130,15 @@ int main(int argc, char **argv) {
         else if (a == "--tile-dn") parse_ints(next(), tdn, 4);
         else if (a == "--dir") dir = next();
         else if (a == "--panel") panel = std::stoi(next());
+        else if (a == "--pf-kernel") pfk = next();
+        else if (a == "--rank-tab") rank_tab = true;
+        else if (a == "--down-y") down_y = true;
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--t T] [--e E] [--topk K] [--h H] [--i I] [--z Z] [--gu-fmt int1|bitcos] [--path auto|decode|prefill]\n"
                          "  [--routes R] [--iters N] [--warm-ms MS] [--check TOKENS] [--no-neg] [--peak GB/s] [--pin-cpu CPU]\n"
                          "  [--gu nsg,ls,u] [--dn nsg,ls,u] [--down-sum] [--tile-gu mt_m,mt_n,wg_m,wg_n] [--tile-dn ...]\n"
-                         "  [--panel EG] [--dir kernel_dir]\n";
+                         "  [--panel EG] [--pf-kernel fused|wg|i8wg] [--rank-tab] [--down-y] [--dir kernel_dir]\n";
             return 1;
         }
     }
@@ -140,7 +146,13 @@ int main(int argc, char **argv) {
     const bool prefill = path == "prefill" || (path == "auto" && T >= 16);
     const int G = T * TOPK;
     const bool pnl = prefill && panel > 0;
-    const double tol = pnl ? 5e-2 : 1e-2;  // panel GEMMs quantize activations to int8 per (row, 128-group)
+    const bool wg = prefill && !pnl && pfk == "wg", i8wg = prefill && !pnl && pfk == "i8wg";
+    const bool i8act = pnl || i8wg;  // int8 activations (quant_a, gather_q scratch)
+    const double tol = i8act ? 5e-2 : 1e-2;  // int8 activations per (row, 128-group)
+    if (pfk != "fused" && pfk != "wg" && pfk != "i8wg") {
+        std::cerr << "--pf-kernel fused|wg|i8wg\n";
+        return 1;
+    }
     panel = std::min(panel, E);
     if (gu_fmt != "int1" && gu_fmt != "bitcos") {
         std::cerr << "--gu-fmt int1|bitcos\n";
@@ -213,7 +225,31 @@ int main(int argc, char **argv) {
     cl_kernel k_gu, k_dn = nullptr, k_rd = nullptr, k_route = nullptr, k_gather = nullptr, k_fin = nullptr;
     cl_kernel k_quant = nullptr, k_gather_q = nullptr, k_dec = nullptr, k_pup = nullptr, k_pgate = nullptr,
               k_pdn = nullptr, k_comb = nullptr;
-    if (pnl) {
+    if (wg || i8wg) {
+        const std::string f = wg ? "bitcos_fp8s_moe_wg.cl" : "bitcos_i8_moe_wg.cl";
+        const std::string xo = wg ? (rank_tab ? " -DRANK_TAB" : "") : " -DFP8S -DQMODE=0 -DWRITE_Q";
+        cl_program pgu = build(bc_gu ? f : gu_file, popt(tgu) + (bc_gu ? xo : "")),
+                   pdn = build(f, popt(tdn) + xo + (i8wg && down_y ? " -DY16" : ""));
+        if (i8wg) {
+            k_route = kern(pdn, "int2_moe_route");
+            k_quant = kern(pdn, "quant_a");
+            k_gather_q = kern(pdn, "int2_moe_gather_q");
+            k_fin = kern(pdn, "bitcos_i8_moe_finalize");
+            k_dn = kern(pdn, down_y ? "bitcos_i8_moe_down_y_wg" : "bitcos_i8_moe_down_combine_wg");
+            if (down_y) k_comb = kern(pdn, "int2_moe_combine");
+            if (bc_gu) k_gu = kern(pgu, "bitcos_i8_moe_gate_up_wg");
+        } else {
+            k_route = kern(pgu, "moe_route");
+            k_fin = kern(pdn, "fp8s_moe_finalize");
+            k_dn = kern(pdn, "bitcos_fp8s_moe_down_combine_wg");
+            if (bc_gu) k_gu = kern(pgu, "bitcos_fp8s_moe_gate_up_wg");
+        }
+        if (!bc_gu) k_gu = kern(pgu, "int1_fp8s_moe_gate_up_fused");
+        if (wg || !bc_gu) k_gather = kern(pgu, "moe_gather");
+        std::cout << "Prefill (" << pfk << (rank_tab && wg ? ", rank table" : "") << "): tiles gate_up " << tgu[0] << ","
+                  << tgu[1] << "," << tgu[2] << "," << tgu[3] << " down " << tdn[0] << "," << tdn[1] << "," << tdn[2] << ","
+                  << tdn[3] << "\n";
+    } else if (pnl) {
         const std::string po = " -DFP8S -DQMODE=0 -DWRITE_Q";
         cl_program pup = build("bitcos_panel_i8_moe.cl", popt(tgu) + po),
                    pgate = build("bitcos_panel_i8_moe.cl", popt(tgu) + po + " -DPOSTOP=1"),
@@ -276,10 +312,30 @@ int main(int argc, char **argv) {
         CL_CHECK(err);
         return m;
     };
-    struct Dev { cl_mem B, O = nullptr, S, SR = nullptr; };
+    struct Dev { cl_mem B, O = nullptr, S, SR = nullptr, RT = nullptr; };
+    // per-64-K-step sign ranks [E][K/64, N] (ushort): non-zeros of the column above the step
+    auto rank_table = [&](const Proj &p) {
+        std::vector<uint16_t> rt((size_t)p.E * (p.K / 64) * p.N);
+#pragma omp parallel for
+        for (int e = 0; e < p.E; ++e)
+            for (int n = 0; n < p.N; ++n) {
+                uint32_t r = 0;
+                for (int s = 0; s < p.K / 64; ++s) {
+                    rt[((size_t)e * (p.K / 64) + s) * p.N + n] = (uint16_t)r;
+                    r += __builtin_popcount(p.raw[e].buf[(size_t)(2 * s) * p.N + n]) +
+                         __builtin_popcount(p.raw[e].buf[(size_t)(2 * s + 1) * p.N + n]);
+                }
+            }
+        return rt;
+    };
     auto up_bc = [&](const Proj &p) {
-        return Dev{mk(p.buf.data(), p.buf.size() * 4), mk(p.off.data(), p.off.size() * 4), mk(p.S.data(), p.S.size()),
-                   mk(p.SR.data(), p.SR.size() * 4)};
+        Dev d{mk(p.buf.data(), p.buf.size() * 4), mk(p.off.data(), p.off.size() * 4), mk(p.S.data(), p.S.size()),
+              mk(p.SR.data(), p.SR.size() * 4)};
+        if (wg) {
+            const auto rt = rank_tab ? rank_table(p) : std::vector<uint16_t>(1, 0);
+            d.RT = mk(rt.data(), rt.size() * 2);
+        }
+        return d;
     };
     auto up_i1 = [&](const Int1Proj &p) { return Dev{mk(p.B.data(), p.B.size() * 4), nullptr, mk(p.S.data(), p.S.size())}; };
     const Dev dg = bc_gu ? up_bc(bg) : up_i1(ig), du = bc_gu ? up_bc(bu) : up_i1(iu), dd = up_bc(bd);
@@ -312,7 +368,7 @@ int main(int argc, char **argv) {
     std::vector<dt16> X((size_t)T * H);
     for (auto &x : X) x = fromf(ux(rng));
     cl_mem dX = mk(X.data(), X.size() * 2), dH = mk(nullptr, (size_t)G * I * 2), dO = mk(nullptr, (size_t)T * H * 2);
-    cl_mem dY = mk(nullptr, prefill && !pnl ? 4 : (size_t)G * H * 4), dXs = mk(nullptr, prefill ? (size_t)G * H * 2 : 4);
+    cl_mem dY = mk(nullptr, prefill && !pnl && !down_y ? 4 : (size_t)G * H * 4), dXs = mk(nullptr, prefill ? (size_t)G * H * 2 : 4);
     cl_mem d_meta = mk(nullptr, (2 * (size_t)E + 2) * 4), d_perm = mk(nullptr, (size_t)G * 4), d_inv = mk(nullptr, (size_t)G * 4);
     std::vector<float> zf(prefill ? (size_t)T * H : 1, 0.0f);
     cl_mem dO32 = mk(zf.data(), zf.size() * 4);
@@ -320,9 +376,9 @@ int main(int argc, char **argv) {
     auto ldsa = [](int m) { return (size_t)(m + 31) & ~size_t{31}; };
     const size_t pnl_words = (size_t)std::max(panel, 1) * std::max((size_t)(H / 16) * I, (size_t)(I / 16) * H);
     cl_mem dB2 = mk(nullptr, pnl ? pnl_words * 4 : 4), dU = mk(nullptr, pnl ? (size_t)G * I * 2 : 4);
-    cl_mem dXq = mk(nullptr, pnl ? (size_t)T * H : 4), dSAt = mk(nullptr, pnl ? H / kGS * ldsa(T) * 2 : 4);
-    cl_mem dXsq = mk(nullptr, pnl ? (size_t)G * H : 4), dSA1 = mk(nullptr, pnl ? H / kGS * ldsa(G) * 2 : 4);
-    cl_mem dHq = mk(nullptr, pnl ? (size_t)G * I : 4), dSA2 = mk(nullptr, pnl ? I / kGS * ldsa(G) * 2 : 4);
+    cl_mem dXq = mk(nullptr, i8act ? (size_t)T * H : 4), dSAt = mk(nullptr, i8act ? H / kGS * ldsa(T) * 2 : 4);
+    cl_mem dXsq = mk(nullptr, i8act ? (size_t)G * H : 4), dSA1 = mk(nullptr, i8act ? H / kGS * ldsa(G) * 2 : 4);
+    cl_mem dHq = mk(nullptr, i8act ? (size_t)G * I : 4), dSA2 = mk(nullptr, i8act ? I / kGS * ldsa(G) * 2 : 4);
 
     // ---- one MoE block; gate scales can be swapped (negative control)
     cl_mem sg_used = dg.S;
@@ -340,6 +396,48 @@ int main(int argc, char **argv) {
         if (ev) ev->push_back(e), lab->push_back(name);
     };
     auto run = [&](const Route &r, std::vector<cl_event> *ev) {
+        if (wg || i8wg) {
+            const size_t rwg = std::min<size_t>(1024, max_wg), rpt = (size_t)tgu[0] * tgu[2];
+            const size_t tiles = (G + rpt - 1) / rpt + E;
+            auto grid = [&](int N, const int *t) {
+                return std::vector<size_t>{(size_t)((N + t[1] * t[3] - 1) / (t[1] * t[3])) * 16 * t[2] * t[3], tiles};
+            };
+            set(k_route, {r.d_ids, d_meta, d_perm, d_inv}, {G});
+            enq(k_route, {rwg}, {rwg}, ev, "route");
+            auto quant = [&](cl_mem a, cl_mem sa, cl_mem aq, int M, int K, const char *n) {
+                set(k_quant, {a, sa, aq}, {M, K});
+                enq(k_quant, {(size_t)K / kGS * 16, (size_t)M}, {16, 1}, ev, n);
+            };
+            if (i8wg && bc_gu) {
+                quant(dX, dSAt, dXq, T, H, "quant_x");
+                set(k_gather_q, {dXq, dSAt, d_perm, dXsq, dSA1}, {T, G, H});
+                enq(k_gather_q, {256, (size_t)G}, {256, 1}, ev, "gather_q");
+                set(k_gu, {d_meta, dXsq, dSA1, dg.B, dg.O, sg_used, du.B, du.O, du.S, dH}, {G, I, H});
+            } else {
+                set(k_gather, {dX, d_perm, dXs}, {H});
+                enq(k_gather, {256, (size_t)G}, {256, 1}, ev, "gather");
+                if (!bc_gu) set(k_gu, {d_meta, dXs, dg.B, sg_used, du.B, du.S, dH}, {I, H});
+                else set(k_gu, {d_meta, dXs, dg.B, dg.O, sg_used, dg.RT, du.B, du.O, du.S, du.RT, dH}, {I, H});
+            }
+            enq(k_gu, grid(I, tgu), {(size_t)16 * tgu[2] * tgu[3], 1}, ev, "gate_up");
+            if (i8wg) {
+                quant(dH, dSA2, dHq, G, I, "quant_h");
+                if (down_y) {
+                    set(k_dn, {d_meta, dHq, dSA2, dd.B, dd.O, dd.S, dY}, {G, H, I});
+                    enq(k_dn, grid(H, tdn), {(size_t)16 * tdn[2] * tdn[3], 1}, ev, "down");
+                    set(k_comb, {dY, d_inv, r.d_rw, dO}, {H});
+                    enq(k_comb, {(size_t)(H + 63) / 64 * 64, (size_t)T}, {64, 1}, ev, "combine");
+                    return;
+                }
+                set(k_dn, {d_meta, d_perm, r.d_rw, dHq, dSA2, dd.B, dd.O, dd.S, dO32}, {G, H, I});
+            } else {
+                set(k_dn, {d_meta, d_perm, r.d_rw, dH, dd.B, dd.O, dd.S, dd.RT, dO32}, {H, I});
+            }
+            enq(k_dn, grid(H, tdn), {(size_t)16 * tdn[2] * tdn[3], 1}, ev, "down_combine");
+            set(k_fin, {dO32, dO}, {});
+            enq(k_fin, {(size_t)T * H}, {256}, ev, "finalize");
+            return;
+        }
         if (pnl) {
             const size_t rwg = std::min<size_t>(1024, max_wg), rpt = (size_t)tgu[0] * tgu[2];
             const size_t gtiles = (G + rpt - 1) / rpt + panel;
@@ -532,7 +630,9 @@ int main(int argc, char **argv) {
     std::cout << "bits/weight (incl. scales, BITCOS pad and ranks): gate/up "
               << std::setprecision(3) << 8.0 * (ebytes_gu[0] / 2) / ((double)H * I) << ", down "
               << 8.0 * ebytes_dn[0] / ((double)H * I) << "\n";
-    std::cout << std::setprecision(1) << "RESULT T=" << T << " " << (prefill ? (pnl ? "prefill-panel" : "prefill") : "decode")
+    std::cout << std::setprecision(1) << "RESULT T=" << T << " "
+              << (prefill ? (pnl ? "prefill-panel" : (wg || i8wg ? "prefill-" + pfk + (wg && rank_tab ? "-rt" : "") : "prefill"))
+                          : "decode")
               << " gu=" << gu_fmt
               << ": block " << us << " us, weights " << std::setprecision(2) << bytes / 1e6 << " MB/call -> "
               << std::setprecision(1) << gbs << " GB/s";
