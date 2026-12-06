@@ -34,6 +34,7 @@ The int1 variant has the same kernels and constraints as int2_fp16_upcvt.
 | [int2_fp8s_upcvt](int2_fp8s_upcvt/) | int2 GEMV + GEMM, E4M3 scales (FP8-domain decode for the GEMV, upconverted scale for the GEMM) |
 | [int1_fp8s_upcvt](int1_fp8s_upcvt/) | int1 GEMV + GEMM, E4M3 scales |
 | [int2_via_int2_x_int8_dpas](int2_via_int2_x_int8_dpas/) `--fp8s` | the s8 x s2 path with E4M3 scales (fastest small-M and prefill path on Xe3) |
+| [int1_via_int2_x_int8_dpas](int1_via_int2_x_int8_dpas/) | binary (1-bit) weights on s8 x s2 DPAS, int8 activations, E4M3 scales: GEMV/GEMM (M = 8 2.1-3.2x, GEMM 1.34-1.53x over int1_fp8s_upcvt) and the MoE binary gate/up (`fp8s_moe --gu-i8`) |
 | [bitcos_fp8s_upcvt](bitcos_fp8s_upcvt/) | BITCOS GEMV + fused GEMM, E4M3 scales, FP8 mask-LUT decode |
 | [bitcos_panel_f16](bitcos_panel_f16/) | BITCOS prefill: decode to L3-resident int2 panels, then fp16 DPAS (fp16 or E4M3 scales) |
 | [bitcos_via_int2_x_int8_dpas](bitcos_via_int2_x_int8_dpas/) | BITCOS GEMM on s8 x s2 DPAS, activations quantized upfront (prototype) |

@@ -1,0 +1,30 @@
+// Binary (1-bit) weights for the int8 x int2 DPAS (intel_sub_group_i8_i2_matrix_mad_k32).
+//
+// Storage, 1 bit per weight: uint [K/32, N], word (kp, n) holds rows 32 kp .. 32 kp + 31 of column n:
+// bit 2j + 1 = row 32 kp + j, bit 2j = row 32 kp + 16 + j (j < 16); bit 1 -> -1, bit 0 -> +1.
+// The DPAS B operand of a K32 chunk is two XeTLA int2 words (row 16c + j at bits 2j, +1 -> 1, -1 -> 3). With the
+// interleaved order above the sign bits already sit at (or one shift from) the odd positions, so the expansion is
+// an or with the low bits (code 01 / 11), no masking:
+//   rows  0..15:  m       | 0x55555555
+//   rows 16..31: (m << 1) | 0x55555555
+inline uint2 i1_to_i2(uint m) { return (uint2)(m | 0x55555555u, (m << 1) | 0x55555555u); }
+
+// one 128-K step of one 16-column block: 4 storage rows (one 2D read) -> the 8 int2 words w[2c], w[2c + 1] of the
+// four K32 chunks c
+inline void i1_load_step(const __global uint *B, int N, int K, int n0, int s, uint *w) {
+    uint m[4];
+    intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, s * 4), m);
+    for (int c = 0; c < 4; ++c) {
+#ifdef DIAG_NOEXP  // timing diagnostic only (wrong results)
+        w[2 * c] = w[2 * c + 1] = m[c];
+        continue;
+#endif
+        const uint2 v = i1_to_i2(m[c]);
+        w[2 * c] = v.x;
+        w[2 * c + 1] = v.y;
+    }
+}
+
+inline void i1_prefetch_step(const __global uint *B, int N, int K, int n0, int s) {
+    intel_sub_group_2d_block_prefetch_32b_4r16x1c((__global void *)B, N * 4, K / 32, N * 4, (int2)(n0, s * 4));
+}

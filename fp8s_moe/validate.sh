@@ -23,4 +23,9 @@ for f in int1 bitcos; do
   run --gu-fmt $f --t 512 --pf-kernel i8wg --tile-gu 32,16,2,4 --tile-dn 32,32,2,2
   run --gu-fmt $f --t 700 --pf-kernel i8wg --down-y --tile-gu 16,32,4,2 --tile-dn 16,64,4,2
 done
+# binary gate/up on s8 x s2 DPAS (../int1_via_int2_x_int8_dpas), own row tiling
+run --gu-fmt int1 --t 700 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2
+run --gu-fmt int1 --t 512 --pf-kernel i8wg --gu-i8 --tile-gu 16,32,2,2 --tile-dn 32,32,2,2
+run --gu-fmt int1 --t 300 --e 64 --h 2048 --i 768 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 32,32,2,4 --tile-dn 16,64,4,2
+run --gu-fmt int1 --t 2048 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2 --cl-opts "-DPF=0 -DPFA=0"
 exit $fail

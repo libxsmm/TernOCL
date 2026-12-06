@@ -20,7 +20,8 @@ two to the fp32 result, so scales below the E4M3 normal range can be stored shif
 | layer type | T | path | flags |
 | --- | --- | --- | --- |
 | any | 1-8 (decode) | decode GEMVs | int1 gate/up: `--gu 2,8,1 --dn 2,1,2`; BITCOS gate/up: `--gu 2,4,1 --dn 1,1,1` |
-| binary gate/up, ternary down | 512-8192 | fused prefill (default) | T = 512: `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4`; T >= 2048: `--tile-gu 32,16,1,2 --tile-dn 32,32,1,4` |
+| binary gate/up, ternary down | 512 | fused prefill (default) | `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4` |
+| binary gate/up, ternary down | >= 2048 | binary gate/up on s8 x s2 DPAS ([../int1_via_int2_x_int8_dpas](../int1_via_int2_x_int8_dpas)), i8wg down + combine | `--pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2` |
 | all-ternary | < 2048 | fused prefill (default) | `--gu-fmt bitcos --tile-gu 16,32,1,4 --tile-dn 16,32,1,4` |
 | all-ternary | >= 2048 | BITCOS -> int2 shared per work-group, s8 x s2 DPAS, fp16 down rows + combine | `--gu-fmt bitcos --pf-kernel i8wg --down-y --tile-gu 16,32,4,2 --tile-dn 16,64,4,2` |
 
@@ -29,6 +30,11 @@ The all-ternary large-T path ([bitcos_i8_moe_wg.cl](bitcos_i8_moe_wg.cl)) quanti
 131.3 vs 168.3 at 8192. Its error against the fp64 reference is about 1.5e-2 (fp16 paths: 3e-4). The driver does
 not switch paths by T; pass the flags above. Details and the variants that did not pay are under "Large-T BITCOS
 prefill" below.
+
+The binary large-T path (`--gu-i8`, [../int1_via_int2_x_int8_dpas/int1_i8_moe.cl](../int1_via_int2_x_int8_dpas/int1_i8_moe.cl))
+runs the 1-bit gate/up on s8 x s2 DPAS with the same int8 activations (about 1.2e-2 error). Block: 27.6 vs 32.9 ms
+at T = 2048, 47.5 vs 60.7 at 4096, 90.7 vs 119.1 at 8192 (gate_up alone 1.35-1.58x). At T = 512 it is at parity
+(17.6 vs 17.5 ms); keep fused. See "Binary gate/up on s8 x s2 DPAS" below.
 
 ## Kernels
 
@@ -151,7 +157,8 @@ T = 2048, all-ternary, gate_up / down / block (fused: 32,16,1,4 / 32,32,1,4):
 | **i8wg + down-y** (`--tile-gu 16,32,4,2 --tile-dn 16,64,4,2`) | **23.2** | **12.4 + 1.9 combine** | **40.2 ms, 20.5 TFLOPS** |
 
 All-ternary, fused vs i8wg + down-y: T = 512 23.3 vs 27.6 ms (keep fused), 2048 49.8 vs 40.2, 4096 87.4 vs 69.2,
-8192 168.3 vs 131.3 (25.1 TFLOPS). With int1 gate/up the fused path stays best (33.0 vs 34.6 ms at T = 2048).
+8192 168.3 vs 131.3 (25.1 TFLOPS). With the fp16 int1 gate/up the fused path stays best (33.0 vs 34.6 ms at
+T = 2048); `--gu-i8` (below) replaces it from T = 2048.
 
 * Sharing the fp16 decode costs more than it saves. Each shared unit is 2 KB of SLM per 16 columns and 64 K, and
   the per-step barrier keeps the sub-groups in lockstep. The int2 codes are 8x smaller, so sharing them pays.
@@ -161,3 +168,19 @@ All-ternary, fused vs i8wg + down-y: T = 512 23.3 vs 27.6 ms (keep fused), 2048 
 * fp32 atomics limit the down + combine: 16384 x 4096 atomics at T = 2048. fp16 rows and a combine pass save 1-3 ms.
 * The int8 paths quantize activations per (row, 128-group): 1.3-1.6e-2 relative error against 3e-4 for the fp16
   paths, checked with a 5e-2 gate.
+
+## Binary gate/up on s8 x s2 DPAS (`--gu-i8`)
+
+With `--gu-fmt int1 --pf-kernel i8wg`, `--gu-i8` replaces the fp16 int1 gate/up with `int1_i8_moe_gate_up` from
+[../int1_via_int2_x_int8_dpas](../int1_via_int2_x_int8_dpas). The driver repacks the binary experts on the host
+into that directory's 1-bit layout. The kernel expands them in registers to int2 codes and runs gate and up on
+the native s8 x s2 DPAS from the int8 activations of `quant_a` + `int2_moe_gather_q`, prefetching the next step's
+weights and A tile. `int1_i8_moe_tiles` gives gate/up its own row tiling, so `--tile-gu` and `--tile-dn` may use
+different row tiles. `--cl-opts "-D..."` passes extra build options to all programs (e.g. `-DPF=0 -DPFA=0`).
+
+| T | gate_up, fp16 int1 fused | gate_up, `--gu-i8` | block, fused | block, `--gu-i8` + i8wg down-y |
+| --- | --- | --- | --- | --- |
+| 512 | 9.02 ms | 8.69 ms | 17.5 ms | 17.6 ms (with `--tile-dn 16,32,1,4`) |
+| 2048 | 14.54 ms | **10.78 ms** | 32.9 ms | **27.6 ms** |
+| 4096 | 26.72 ms | **16.91 ms** | 60.7 ms | **47.5 ms** |
+| 8192 | 50.09 ms | **31.81 ms** | 119.1 ms | **90.7 ms** |
