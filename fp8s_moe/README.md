@@ -22,6 +22,7 @@ two to the fp32 result, so scales below the E4M3 normal range can be stored shif
 | any | 1-8 (decode) | decode GEMVs | int1 gate/up: `--gu 2,8,1 --dn 2,1,2`; BITCOS gate/up: `--gu 2,4,1 --dn 1,1,1` |
 | binary gate/up, ternary down | 512 | fused prefill (default) | `--tile-gu 32,16,1,4 --tile-dn 32,32,1,4` |
 | binary gate/up, ternary down | >= 2048 | binary gate/up on s8 x s2 DPAS ([../int1_via_int2_x_int8_dpas](../int1_via_int2_x_int8_dpas)), i8wg down + combine | `--pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2` |
+| binary gate/up, any T | - | one weight copy for all of the above | add `--gu-pc` to every run (decode, fused and `--gu-i8`) |
 | all-ternary | < 2048 | fused prefill (default) | `--gu-fmt bitcos --tile-gu 16,32,1,4 --tile-dn 16,32,1,4` |
 | all-ternary | >= 2048 | BITCOS -> int2 shared per work-group, s8 x s2 DPAS, fp16 down rows + combine | `--gu-fmt bitcos --pf-kernel i8wg --down-y --tile-gu 16,32,4,2 --tile-dn 16,64,4,2` |
 
@@ -177,6 +178,22 @@ into that directory's 1-bit layout. The kernel expands them in registers to int2
 the native s8 x s2 DPAS from the int8 activations of `quant_a` + `int2_moe_gather_q`, prefetching the next step's
 weights and A tile. `int1_i8_moe_tiles` gives gate/up its own row tiling, so `--tile-gu` and `--tile-dn` may use
 different row tiles. `--cl-opts "-D..."` passes extra build options to all programs (e.g. `-DPF=0 -DPFA=0`).
+
+**One weight copy for decode and prefill (`--gu-pc`).** Without it, `--gu-i8` reads its own layout and the decode
+kernels read select masks, i.e. two copies of the binary gate/up. With `--gu-pc` all int1 kernels read one
+per-column layout, word `(kp, n)` = rows `32 kp + 2i` at bit `i` and `32 kp + 2i + 1` at bit `16 + i`:
+* the fp16 decode GEMVs and the fused prefill build with `-DSHL` (int1_fp8s_upcvt.cl's shift decode, `shl` + `bfn`
+  per DPAS register);
+* `--gu-i8` reads the same words. Its 3-op expansion then feeds the DPAS K positions in a fixed order within each
+  32-row block, and `int1_i8_moe_gather_q_pc` copies the int8 activation rows in that order (two `shuffle2` per
+  32 bytes, in place of `int2_moe_gather_q`).
+
+| path (E = 288, top-8, H = 4096, I = 2048) | select masks / own int1_i2 copy | `--gu-pc` (one copy) |
+| --- | --- | --- |
+| decode T = 1 / 2 / 4 / 8, block | 416.8 / 832.2 / 1636.0 / 3249.2 us | 415.0 / 831.9 / 1643.5 / 3231.6 us |
+| fused prefill T = 512, gate_up | 9.02 ms | 9.06 ms |
+| `--gu-i8` T = 2048 / 4096 / 8192, gate_up | 10.76 / 16.88 / 31.91 ms | 10.73 / 16.89 / 31.82 ms |
+| `--gu-i8` T = 2048 / 4096 / 8192, block | 27.57 / 47.57 / 90.72 ms | 27.56 / 47.57 / 90.69 ms |
 
 | T | gate_up, fp16 int1 fused | gate_up, `--gu-i8` | block, fused | block, `--gu-i8` + i8wg down-y |
 | --- | --- | --- | --- | --- |

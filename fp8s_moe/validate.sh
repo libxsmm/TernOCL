@@ -28,4 +28,10 @@ run --gu-fmt int1 --t 700 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 
 run --gu-fmt int1 --t 512 --pf-kernel i8wg --gu-i8 --tile-gu 16,32,2,2 --tile-dn 32,32,2,2
 run --gu-fmt int1 --t 300 --e 64 --h 2048 --i 768 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 32,32,2,4 --tile-dn 16,64,4,2
 run --gu-fmt int1 --t 2048 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2 --cl-opts "-DPF=0 -DPFA=0"
+# one per-column copy of the binary weights for decode, fused prefill and --gu-i8
+run --gu-fmt int1 --gu-pc --t 1
+run --gu-fmt int1 --gu-pc --t 4 --down-sum --dn 1,2,1
+run --gu-fmt int1 --gu-pc --t 512 --tile-gu 32,16,1,4 --tile-dn 32,32,1,4
+run --gu-fmt int1 --gu-pc --t 700 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 16,32,1,4 --tile-dn 16,64,4,2
+run --gu-fmt int1 --gu-pc --t 300 --e 64 --h 2048 --i 768 --pf-kernel i8wg --down-y --gu-i8 --tile-gu 32,32,2,4 --tile-dn 16,64,4,2
 exit $fail

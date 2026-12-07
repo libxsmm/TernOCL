@@ -106,6 +106,7 @@ int main(int argc, char **argv) {
     bool rank_tab = false;       // wg: per-step sign ranks from a table instead of the running popcount
     bool down_y = false;         // i8wg: down writes Y (fp16 sorted rows) + a combine kernel instead of fp32 atomics
     bool gu_i8 = false;          // i8wg, int1: binary gate/up on s8 x s2 DPAS (../int1_via_int2_x_int8_dpas/int1_i8_moe.cl)
+    bool gu_pc = false;          // int1: per-column weight layout (fp16 kernels -DSHL; --gu-i8 reads it via a permuted gather)
     std::string cl_xopts;        // extra OpenCL build options (all programs)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -136,13 +137,14 @@ int main(int argc, char **argv) {
         else if (a == "--rank-tab") rank_tab = true;
         else if (a == "--down-y") down_y = true;
         else if (a == "--gu-i8") gu_i8 = true;
+        else if (a == "--gu-pc") gu_pc = true;
         else if (a == "--cl-opts") cl_xopts = next();
         else {
             std::cerr << "usage: " << argv[0]
                       << " [--t T] [--e E] [--topk K] [--h H] [--i I] [--z Z] [--gu-fmt int1|bitcos] [--path auto|decode|prefill]\n"
                          "  [--routes R] [--iters N] [--warm-ms MS] [--check TOKENS] [--no-neg] [--peak GB/s] [--pin-cpu CPU]\n"
                          "  [--gu nsg,ls,u] [--dn nsg,ls,u] [--down-sum] [--tile-gu mt_m,mt_n,wg_m,wg_n] [--tile-dn ...]\n"
-                         "  [--panel EG] [--pf-kernel fused|wg|i8wg] [--rank-tab] [--down-y] [--gu-i8] [--cl-opts \"-D..\"] [--dir kernel_dir]\n";
+                         "  [--panel EG] [--pf-kernel fused|wg|i8wg] [--rank-tab] [--down-y] [--gu-i8] [--gu-pc] [--cl-opts \"-D..\"] [--dir kernel_dir]\n";
             return 1;
         }
     }
@@ -164,6 +166,10 @@ int main(int argc, char **argv) {
     }
     if (gu_i8 && (bc_gu || !i8wg)) {
         std::cerr << "--gu-i8: --gu-fmt int1 --pf-kernel i8wg (prefill)\n";
+        return 1;
+    }
+    if (gu_pc && bc_gu) {
+        std::cerr << "--gu-pc: --gu-fmt int1\n";
         return 1;
     }
     if (H % 128 || I % 128 || H % 16 || I % 16 || (!prefill && (H % (64 * (bc_gu ? gu[1] : 1)) || I % (64 * dn[1])))) {
@@ -205,7 +211,7 @@ int main(int argc, char **argv) {
         const char *p = src.c_str();
         cl_program prog = clCreateProgramWithSource(ctx, 1, &p, nullptr, &err);
         CL_CHECK(err);
-        const std::string o = "-cl-std=CL3.0 -I " + dir + " -DSIGN_IL -DTOPK=" + std::to_string(TOPK) + " " + opts + " " + cl_xopts;
+        const std::string o = "-cl-std=CL3.0 -I " + dir + " -DSIGN_IL -DTOPK=" + std::to_string(TOPK) + " " + opts + (gu_pc ? " -DSHL" : "") + " " + cl_xopts;
         err = clBuildProgram(prog, 1, &dev, o.c_str(), nullptr, nullptr);
         if (err != CL_SUCCESS) {
             size_t len = 0;
@@ -219,6 +225,7 @@ int main(int argc, char **argv) {
     };
     auto kern = [&](cl_program p, const char *n) {
         cl_kernel k = clCreateKernel(p, n, &err);
+        if (err != CL_SUCCESS) std::cerr << "kernel " << n << ": ";
         CL_CHECK(err);
         return k;
     };
@@ -254,6 +261,7 @@ int main(int argc, char **argv) {
         }
         if (gu_i8) k_gu = kern(pgu, "int1_i8_moe_gate_up"), k_tiles = kern(pgu, "int1_i8_moe_tiles");
         else if (!bc_gu) k_gu = kern(pgu, "int1_fp8s_moe_gate_up_fused");
+        if (gu_i8 && gu_pc) k_gather_q = kern(pgu, "int1_i8_moe_gather_q_pc");
         if (wg || (!bc_gu && !gu_i8)) k_gather = kern(pgu, "moe_gather");
         std::cout << "Prefill (" << pfk << (rank_tab && wg ? ", rank table" : "") << (gu_i8 ? ", gate/up s8 x s2" : "")
                   << "): tiles gate_up " << tgu[0] << ","
@@ -362,9 +370,24 @@ int main(int argc, char **argv) {
                 }
         return b;
     };
+    // --gu-pc layout (int1_fp8s_upcvt.cl -DSHL): word (kp, n) bit i = row 32 kp + 2i, bit 16 + i = row 32 kp + 2i + 1
+    auto pc_layout = [](const Int1Proj &p) {
+        std::vector<uint32_t> b(p.B.size());
+#pragma omp parallel for collapse(2)
+        for (int e = 0; e < p.E; ++e)
+            for (int kp = 0; kp < p.K / 32; ++kp)
+                for (int n = 0; n < p.N; ++n) {
+                    uint32_t v = 0;
+                    for (int i = 0; i < 16; ++i)
+                        v |= (uint32_t)(p.w(e, 32 * kp + 2 * i, n) < 0) << i |
+                             (uint32_t)(p.w(e, 32 * kp + 2 * i + 1, n) < 0) << (16 + i);
+                    b[((size_t)e * (p.K / 32) + kp) * p.N + n] = v;
+                }
+        return b;
+    };
     auto up_i1 = [&](const Int1Proj &p) {
-        if (gu_i8) {
-            const auto b = i2_layout(p);
+        if (gu_pc || gu_i8) {
+            const auto b = gu_pc ? pc_layout(p) : i2_layout(p);
             return Dev{mk(b.data(), b.size() * 4), nullptr, mk(p.S.data(), p.S.size())};
         }
         return Dev{mk(p.B.data(), p.B.size() * 4), nullptr, mk(p.S.data(), p.S.size())};
@@ -670,7 +693,7 @@ int main(int argc, char **argv) {
     std::cout << std::setprecision(1) << "RESULT T=" << T << " "
               << (prefill ? (pnl ? "prefill-panel" : (wg || i8wg ? "prefill-" + pfk + (wg && rank_tab ? "-rt" : "") : "prefill"))
                           : "decode")
-              << " gu=" << gu_fmt << (gu_i8 ? "-i8" : "")
+              << " gu=" << gu_fmt << (gu_i8 ? "-i8" : "") << (gu_pc ? "-pc" : "")
               << ": block " << us << " us, weights " << std::setprecision(2) << bytes / 1e6 << " MB/call -> "
               << std::setprecision(1) << gbs << " GB/s";
     if (peak > 0) std::cout << " (" << 100.0 * gbs / peak << "% of " << peak << ")";

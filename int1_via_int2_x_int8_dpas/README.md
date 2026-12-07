@@ -35,6 +35,7 @@ A 128-K step of a 16-column block is a single `32b_4r16x1c` 2D read. This layout
 | | `quant_a` | from int2_int8_dpas.cl: per (row, 128-group) scale, int8 A with `-DWRITE_Q` (`--qmode 0`) |
 | [int1_i8_moe.cl](int1_i8_moe.cl) | `int1_i8_moe_gate_up` | MoE prefill gate+up per expert row tile: gate and up from one int8 A tile, SiLU * up epilogue, `PF` / `PFA` prefetch |
 | | `int1_i8_moe_tiles` | gate/up's own row tiling from `int2_moe_route`'s meta, so gate/up and down can use different row tiles |
+| | `int1_i8_moe_gather_q_pc` | `int2_moe_gather_q` for weights in the per-column layout of the fp16 decode kernels (`int1_fp8s_upcvt.cl -DSHL`): copies the int8 rows in the K order that the expansion of those words feeds the DPAS, so decode and prefill share one weight copy (`fp8s_moe --gu-pc`) |
 
 The MoE kernel runs from [../fp8s_moe](../fp8s_moe) (`--gu-fmt int1 --pf-kernel i8wg --gu-i8`), next to the
 BITCOS i8wg down kernel.

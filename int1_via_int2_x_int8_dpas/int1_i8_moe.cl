@@ -44,6 +44,27 @@ __kernel void int1_i8_moe_tiles(const __global int *meta, __global int *meta_gu)
     }
 }
 
+// int2_moe_gather_q for weights in the per-column layout of the fp16 decode kernels (int1_fp8s_upcvt.cl -DSHL:
+// word (kp, n) bit i = row 32 kp + 2i, bit 16 + i = row 32 kp + 2i + 1). int1_i2.clh's expansion of such a word feeds
+// DPAS K position q (of 32) from row lo[q] / hi[q - 16]; the int8 rows are copied in that order, so the weights are
+// read as stored (one copy for decode and prefill).
+__kernel void int1_i8_moe_gather_q_pc(const __global char *Xq, const __global dt *SAt, const __global int *perm,
+        __global char *Xsq, __global dt *SA, int T, int G, int K) {
+    const uchar16 lo = (uchar16)(2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31);
+    const uchar16 hi = (uchar16)(0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29);
+    const int p = get_global_id(1);
+    const int t = perm[p] / TOPK;
+    const __global uchar *src = (const __global uchar *)Xq + (size_t)t * K;
+    __global uchar *dst = (__global uchar *)Xsq + (size_t)p * K;
+    for (int b = get_global_id(0); b < K / 32; b += get_global_size(0)) {
+        const uchar16 a0 = vload16(2 * b, src), a1 = vload16(2 * b + 1, src);
+        vstore16(shuffle2(a0, a1, lo), 2 * b, dst);
+        vstore16(shuffle2(a0, a1, hi), 2 * b + 1, dst);
+    }
+    for (int g = get_global_id(0); g < K / GS; g += get_global_size(0))
+        SA[(size_t)g * LDSA(G) + p] = SAt[(size_t)g * LDSA(T) + t];
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void int1_i8_moe_gate_up(const __global int *meta, const __global char *Xsq, const __global dt *SA,
