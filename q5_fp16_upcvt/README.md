@@ -49,7 +49,8 @@ kernel per program.
 make CXX=g++
 bash validate.sh      # 53 cases: GEMV M = 1, 2, 4 on all shapes, GEMM, E4M3, epilogues, batched, 5 negative controls
 ./build/q5_fp16_upcvt_ocl --m 1 --k 4096 --n 154880 --out-f32 --nsg 2 --ls 4
-../tools/ptl/bench.sh q5_fp16_upcvt 1 8192 4096 --iters 200 --nsg 4 --ls 2      # pinned BKM timing
+PACE=6 bash bench.sh  # the q5 tables below (pinned BKM via ../tools/ptl/bench.sh); --fp8s for E4M3 scales
+PACE=4 bash onednn_ref.sh   # the oneDNN columns (benchdnn; BENCHDNN=path/to/benchdnn)
 ```
 
 ## Tuned flags (Panther Lake iGPU)
@@ -62,41 +63,67 @@ bash validate.sh      # 53 cases: GEMV M = 1, 2, 4 on all shapes, GEMM, E4M3, ep
 | K = 128 / 256 | `--nsg 2 --ls 1` |
 | prefill | `--mt-m 32 --mt-n 32 --wg-m 16 --wg-n 2` (K = 8192); `--wg-m 8 --wg-n 2` (K = 1536, 4096) |
 
-## Results (Panther Lake iGPU, pinned, read roofline 74.1 GiB/s)
+## Results (Panther Lake iGPU, read roofline 74.1 GiB/s)
 
-Decode, fp16 scales (bf16 time = the same shape's bf16 bytes at the roofline, for scale):
+q5: [bench.sh](bench.sh), host thread on E-core 4, paced, >= 1 s warm-up, >= 2 GiB of rotating weights (decode) or
+12 rotating sets (prefill), device-event mean. oneDNN: [onednn_ref.sh](onednn_ref.sh), benchdnn matmul (oneDNN main
+57a00a6, `jit:gemm`), `--cold-cache=all`, same pinning and pacing, fp16 activations and output, symmetric weights:
+f16 (the bytes of a bf16 tensor), s8 with one fp16 scale per output channel, s4 with fp16 scales per 128 or 32 K.
+Bits per weight: q5 5.5, s4 g32 4.5, s4 g128 4.125, s8 row 8, f16 16. Times in ms.
 
-| tensor (K x N) | M = 1 | M = 2 | M = 4 | E4M3, M = 1 | bf16 at roofline |
+Decode, M = 1:
+
+| tensor (K x N) | q5 (% roofline) | oneDNN f16 | s8 row | s4 g128 | s4 g32 |
 | --- | --- | --- | --- | --- | --- |
-| output head 4096 x 154880 (fp32 out) | 5.38 ms, 102% | 5.38 ms | 5.40 ms | 5.17 ms | 16.0 ms |
-| attn_output 8192 x 4096 | 0.302 ms, 96% | 0.304 ms | 0.329 ms, 88% | 0.299 ms | 0.84 ms |
-| 4096 x 1536 | 59.3 us, 92% | 61.4 us | 69.5 us, 79% | 57.4 us | 158 us |
-| 1536 x 4096 | 58.5 us, 93% | 59.9 us | 70.1 us, 78% | 56.8 us | 158 us |
-| 4096 x 512 | 23.4 us, 78% | 27.3 us | 28.4 us, 65% | 21.7 us | 53 us |
-| 4096 x 128 / 64 / 32 | 7.7 / 4.9 / 3.7 us | | | | 13 / 7 / 3 us |
-| 128 x 8192 | 11.1 us | | | | 26 us |
-| 256 x 512 | 3.6 us | | | | 3 us |
-| 64 x (256 x 512), batched | 75.6 us, 97% | | | | 210 us |
+| output head 4096 x 154880 | **5.378** (102%) | 16.18 | 8.051 | 4.171 | 4.531 |
+| attn_output 8192 x 4096 | **0.304** (95%) | 0.843 | 0.449 | 0.231 | 0.248 |
+| 4096 x 1536 | **0.0572** (95%) | 0.164 | 0.0951 | 0.0538 | 0.0572 |
+| 1536 x 4096 | **0.0570** (96%) | 0.162 | 0.0830 | 0.0485 | 0.0496 |
+| 4096 x 512 | **0.0206** (89%) | 0.0580 | 0.0419 | 0.0304 | 0.0323 |
+| 4096 x 128 | **0.0078** | 0.0210 | 0.0832 | 0.0108 | 0.0131 |
+| 128 x 8192 | **0.0111** | 0.0282 | 0.0266 | 0.0591 | 0.0404 |
+| 64 x (256 x 512), batched | **0.0759** (97%) | 0.2206 | 0.1173 | 0.0786 | 0.0785 |
 
-* The head and attn_output (80% of the bytes) run at the read roofline: 2.9x less time than bf16 at its roofline.
-* The K = 128 .. 256 and N <= 128 matrices take 3.6-11 us, i.e. launch-bound; fusing or batching them is the lever.
-* M = 2 costs nothing over M = 1; M = 4 costs 0-9% on the large tensors.
+Decode, M = 4 (speculative / MTP):
 
-Prefill (M = 1024, fp16 scales):
+| tensor (K x N) | q5 | oneDNN f16 | s8 row | s4 g128 | s4 g32 |
+| --- | --- | --- | --- | --- | --- |
+| output head 4096 x 154880 | **5.396** | 16.20 | 8.860 | 6.826 | 6.972 |
+| attn_output 8192 x 4096 | **0.314** | 0.844 | 0.434 | 0.452 | 0.460 |
+| 4096 x 1536 | **0.0614** | 0.164 | 0.0953 | 0.1130 | 0.1135 |
+| 1536 x 4096 | **0.0612** | 0.162 | 0.0905 | 0.0896 | 0.0915 |
+| 4096 x 512 | **0.0236** | 0.0585 | 0.0427 | 0.0970 | 0.1176 |
+| 4096 x 128 | **0.0107** | 0.0208 | 0.0387 | 0.0650 | 0.0835 |
+| 128 x 8192 | **0.0137** | 0.0286 | 0.0280 | 0.0701 | 0.0451 |
 
-| tensor (K x N) | time | TFLOPS |
-| --- | --- | --- |
-| attn_output 8192 x 4096 | 1.91 ms | 36.0 |
-| 4096 x 1536 | 0.356 ms | 36.2 |
-| 1536 x 4096 | 0.328 ms | 39.3 |
-| 4096 x 512 | 0.164 ms | 26.1 |
-| 4096 x 128 | 0.114 ms | 9.4 |
+Other q5 decode points: M = 2 within 0-11% of M = 1 on the tensors with N >= 512; 4096 x 64 / 32 at M = 1: 5.0 /
+3.7 us; 256 x 512 at M = 1: 3.6 us; batched attn_k_b at M = 4: 0.080 ms; E4M3 scales at M = 1: 1-7% faster than
+fp16 scales.
 
-73-80% of the 49 TFLOPS fp16 DPAS peak on the large shapes. With no decode at all (raw words as the operand, a timing
-ceiling) the same loop reaches 38 TFLOPS against 46.6 for the 1-bit kernel: the limit is the 5.5x larger weight
-stream per step, not the decode. What mattered:
+* M = 1, large tensors: q5 runs at the read roofline, 2.8-3.0x faster than oneDNN f16. oneDNN's int4 with group-32
+  scales is 1.0-1.23x faster, i.e. q5 pays for its extra bit (5.5 vs 4.5 bits per weight, 1.22x the bytes) and
+  nothing more. On 4096 x 512, 4096 x 128 and 128 x 8192 q5 is 1.6-3.6x faster than oneDNN int4 g32; the batched
+  attn_k_b is equal.
+* M = 4: q5 is faster than every oneDNN arm on every shape (head 1.29x, attn_output 1.46x vs int4 g32): q5 stays
+  within 0-7% of its M = 1 time on the large tensors, oneDNN's int4 slows down 1.1-6.4x from M = 1 to M = 4.
+* The K = 128 .. 256 and N <= 128 tensors take 3.6-14 us: launch-bound, fusing or batching them is the lever.
 
-* inline vISA for the packed fp16 subtract / multiply and the `bfn` (IGC split the `half2` ops into per-half moves:
-  16.2 -> 26.1 TFLOPS);
-* full unrolling (64-row tiles kept the accumulators in scratch memory: 2.9 TFLOPS);
-* M-tall work-groups sharing the weight tile (16x2 or 8x2 sub-groups: 26 -> 36 TFLOPS), weight prefetch (+5%).
+Prefill, M = 1024:
+
+| tensor (K x N) | q5 (TFLOPS) | oneDNN f16 | s8 row | s4 g128 | s4 g32 |
+| --- | --- | --- | --- | --- | --- |
+| attn_output 8192 x 4096 | **1.915** (35.9) | 3.519 | 3.376 | 1.827 | 2.025 |
+| 4096 x 1536 | **0.358** (36.0) | 0.469 | 0.665 | 0.386 | 0.450 |
+| 1536 x 4096 | **0.327** (39.4) | 0.377 | 0.684 | 0.349 | 0.335 |
+| 4096 x 512 | **0.164** (26.1) | 0.195 | 0.253 | 0.135 | 0.163 |
+| 4096 x 128 | **0.114** (9.4) | | | | |
+
+* q5 is 1.15-1.84x faster than oneDNN f16, on par with oneDNN int4 g32 (0.99-1.26x), and within 5-8% of int4 g128
+  except 4096 x 512 (0.82x).
+* 73-80% of the 49 TFLOPS fp16 DPAS peak on the large shapes. With no decode at all (raw words as the operand, a
+  timing ceiling) the same loop reaches 38 TFLOPS against 46.6 for the 1-bit kernel: the limit is the 5.5x larger
+  weight stream per step, not the decode. What mattered:
+  * inline vISA for the packed fp16 subtract / multiply and the `bfn` (IGC split the `half2` ops into per-half
+    moves: 16.2 -> 26.1 TFLOPS);
+  * full unrolling (64-row tiles kept the accumulators in scratch memory: 2.9 TFLOPS);
+  * M-tall work-groups sharing the weight tile (16x2 or 8x2 sub-groups: 26 -> 36 TFLOPS), weight prefetch (+5%).
