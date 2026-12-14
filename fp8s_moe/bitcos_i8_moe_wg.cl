@@ -1,3 +1,4 @@
+// Xe3P: -DINT2_VIA_SHFL decodes directly to s8 in registers; add -DBITCOS_USE_SLM for the shared path.
 // Fused MoE prefill on BITCOS experts x E4M3 scales on the native s8 x s2 DPAS: per 128-K step every (matrix,
 // 16-column block) of the work-group's columns is decoded once from BITCOS straight to int2 codes (byte LUT,
 // ../common/bitcos_decode8.clh, no fp16 operand build) into SLM (double-buffered) and shared by all WG_M sub-groups.
@@ -12,6 +13,10 @@
 
 #include "int2_moe_prefill_int8.cl"
 #include "bitcos_decode8.clh"
+
+#if defined(INT2_VIA_SHFL) && !defined(BITCOS_USE_SLM)
+#define BC8_REGISTER
+#endif
 
 #ifndef SIGN_IL
 #error "bitcos_i8_moe_wg.cl: the expert buffers are sign-interleaved, build with -DSIGN_IL"
@@ -72,14 +77,105 @@ inline void bc8_a(const __global char *Aq, const __global dt *SA, int G, int row
     for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
 }
 
+#ifdef BC8_REGISTER
+inline int8 bc8_register_operand(uint mask, uint signs) {
+    // LUT index: presence in bits 0:1, next two compact signs in bits 2:3.
+    const uint index = get_sub_group_local_id();
+    const uint first = index & 1u;
+    const uint low = first ? (index & 4u ? 255u : 1u) : 0u;
+    const uint high = index & 2u ? (index & (4u << first) ? 255u : 1u) : 0u;
+    const uint table = (low | (high << 8)) * 0x10001u;
+    uint2 indices = 0;
+#pragma unroll
+    for (int pair = 0; pair < 16; ++pair) {
+        const uint rank = popcount(mask & ((1u << (2 * pair)) - 1u));
+        const uint key = ((mask >> (2 * pair)) & 3u) | (((signs >> rank) & 3u) << 2);
+        indices[pair / 8] |= key << (4 * (pair % 8));
+    }
+        return lookup_pairs(table, indices);
+}
+
+inline void bc8_register_step(const short8 activation[MB][4], const float inverse[MB][8],
+        const __global uint *weights, const __global uchar *scales, int N, int K, int n0, int step,
+        uint ranks[NB], float multiplier, float8 accum[MB][NB]) {
+    const size_t bitmap_words = (size_t)(K / 32) * N;
+    const __global uint *signs = weights + bitmap_words + N;
+#pragma unroll
+    for (int column = 0; column < NB; ++column) {
+        const int start = n0 + 16 * column;
+        if (start >= N) continue;
+        const uint offset = weights[bitmap_words + start + get_sub_group_local_id()];
+        uint bitmap[4];
+        intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)weights, N * 4, K / 32, N * 4,
+                (int2)(start, step * 4), bitmap);
+        const float scale = e4m3_to_float(e4m3_byte_2d(scales, N, K, start, step)) * multiplier;
+        int8 dot[MB];
+#pragma unroll
+        for (int row = 0; row < MB; ++row) dot[row] = 0;
+#pragma unroll
+        for (int half_step = 0; half_step < 2; ++half_step) {
+            const uint base = ranks[column] >> 5;
+            const uint3 window = gather3(signs, offset, base);
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int chunk = 2 * half_step + part;
+                const int8 operand = bc8_register_operand(bitmap[chunk], sign_win(window, base, ranks[column]));
+                ranks[column] += popcount(bitmap[chunk]);
+#pragma unroll
+                for (int row = 0; row < MB; ++row)
+                    dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][chunk], operand, dot[row]);
+            }
+        }
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+            accum[row][column] += convert_float8(dot[row]) * (scale * vload8(0, inverse[row]));
+    }
+}
+
+inline void bc8_register_down(const __global char *Aq, const __global dt *SA, const __global uint *weights,
+        const __global uchar *scales, int G, int row0, int M, int N, int K, int m0, int n0,
+        float multiplier, float8 accum[MB][NB]) {
+    uint ranks[NB] = {0};
+    for (int step = 0; step < K / GS; ++step) {
+        short8 activation[MB][4];
+        float inverse[MB][8];
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+            bc8_a(Aq, SA, G, row0, M, K, m0 + 8 * row, step, activation[row], inverse[row]);
+        bc8_register_step(activation, inverse, weights, scales, N, K, n0, step, ranks, multiplier, accum);
+    }
+}
+#elif defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+inline void bc8_accumulate(const short8 activation[MB][4], const float inverse[MB][8],
+    __local uint *weights, const float scales[NB], float8 accum[MB][NB]) {
+#pragma unroll
+    for (int column = 0; column < NB; ++column) {
+    int8 dot[MB];
+#pragma unroll
+    for (int row = 0; row < MB; ++row) dot[row] = 0;
+#pragma unroll
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        __local uint *src = weights + column * UNIT_DW + chunk * 32;
+        const int8 operand = expand_s2((int2)(intel_sub_group_block_read(src), intel_sub_group_block_read(src + 16)));
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][chunk], operand, dot[row]);
+    }
+#pragma unroll
+    for (int row = 0; row < MB; ++row)
+        accum[row][column] += convert_float8(dot[row]) * (scales[column] * vload8(0, inverse[row]));
+    }
+}
+#else
 inline int8 bc8_dot(const short8 *aq, __local const uint *w) {
     int8 ia = 0;
     for (int c = 0; c < 4; ++c)
-        ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c],
+        ia = INT2_MAD(aq[c],
                 (int2)(intel_sub_group_block_read((__local uint *)(w + 2 * c * 16)),
                        intel_sub_group_block_read((__local uint *)(w + (2 * c + 1) * 16))), ia);
     return ia;
 }
+#endif
 
 #define GU_UNITS (2 * WG_COLS)
 #define GU_UPS ((GU_UNITS + NSG - 1) / NSG)
@@ -90,24 +186,35 @@ __kernel void bitcos_i8_moe_gate_up_wg(const __global int *meta, const __global 
         const __global uint *Bg_all, const __global uint *Og, const __global uchar *Sg_all,
         const __global uint *Bu_all, const __global uint *Ou, const __global uchar *Su_all, __global dt *H_all,
         int G, int N, int K) {
-    __local uchar lut[256];
-    __local uint slm[2 * GU_UNITS * UNIT_DW];
-    build_lut8(lut);
     BC8_TILE
     const size_t so = (size_t)e * E4M3_S_BYTES(K, N), bw = (size_t)(K / 32) * N;
     const __global uint *Bg = Bg_all + Og[e], *Bu = Bu_all + Ou[e];
     const __global uchar *Sg = Sg_all + so, *Su = Su_all + so;
     const __global char *Aq = Xsq + (size_t)row0 * K;
 
+    float8 ag[MB][NB] = {0}, au[MB][NB] = {0};
+#ifdef BC8_REGISTER
+    if (m0 >= M || n0 >= N) return;
+    uint gate_rank[NB] = {0}, up_rank[NB] = {0};
+    for (int step = 0; step < K / GS; ++step) {
+        short8 activation[MB][4];
+        float inverse[MB][8];
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+            bc8_a(Aq, SA, G, row0, M, K, m0 + 8 * row, step, activation[row], inverse[row]);
+        bc8_register_step(activation, inverse, Bg, Sg, N, K, n0, step, gate_rank, 1.0f, ag);
+        bc8_register_step(activation, inverse, Bu, Su, N, K, n0, step, up_rank, 1.0f, au);
+    }
+#else
+    __local uchar lut[256];
+    __local uint slm[2 * GU_UNITS * UNIT_DW];
+    build_lut8(lut);
     uint off[GU_UPS], rank[GU_UPS];
     for (int t = 0; t < GU_UPS; ++t) {
         const int u = sg + t * NSG, n = nwg + 16 * (u % WG_COLS);
         off[t] = u < GU_UNITS && n < N ? ((u / WG_COLS) ? Bu : Bg)[bw + n + lane] : 0u;
         rank[t] = 0u;
     }
-    float8 ag[MB][NB], au[MB][NB];
-    for (int i = 0; i < MB; ++i)
-        for (int j = 0; j < NB; ++j) ag[i][j] = au[i][j] = 0.0f;
 
     for (int s = 0; s < K / GS; ++s) {
         __local uint *buf = slm + (s & 1) * GU_UNITS * UNIT_DW;
@@ -123,6 +230,16 @@ __kernel void bitcos_i8_moe_gate_up_wg(const __global int *meta, const __global 
                 sg_[j] = e4m3_to_float(e4m3_byte_2d(Sg, N, K, n0 + 16 * j, s));
                 su_[j] = e4m3_to_float(e4m3_byte_2d(Su, N, K, n0 + 16 * j, s));
             }
+#if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+            short8 activation[MB][4];
+            float inverse[MB][8];
+#pragma unroll
+            for (int row = 0; row < MB; ++row)
+                bc8_a(Aq, SA, G, row0, M, K, m0 + 8 * row, s, activation[row], inverse[row]);
+            __local uint *gate = buf + (sg % WG_N) * NB * UNIT_DW;
+            bc8_accumulate(activation, inverse, gate, sg_, ag);
+            bc8_accumulate(activation, inverse, gate + WG_COLS * UNIT_DW, su_, au);
+#else
 #pragma unroll
             for (int i = 0; i < MB; ++i) {
                 short8 aq[4];
@@ -138,10 +255,12 @@ __kernel void bitcos_i8_moe_gate_up_wg(const __global int *meta, const __global 
                     }
                 }
             }
+#endif
         }
     }
 
     if (m0 >= M) return;
+#endif
     __global dt *Hs = H_all + (size_t)row0 * N;
     for (int i = 0; i < MB; ++i)
         for (int j = 0; j < NB; ++j) {
@@ -162,24 +281,26 @@ __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void bitcos_i8_moe_down_combine_wg(const __global int *meta, const __global int *perm, const __global dt *RW,
         const __global char *Hq, const __global dt *SA, const __global uint *B_all, const __global uint *O,
         const __global uchar *S_all, __global float *O32, int G, int N, int K) {
-    __local uchar lut[256];
-    __local uint slm[2 * WG_COLS * UNIT_DW];
-    build_lut8(lut);
     BC8_TILE
     const __global uint *B = B_all + O[e];
     const __global uchar *S = S_all + (size_t)e * E4M3_S_BYTES(K, N);
     const __global char *Aq = Hq + (size_t)row0 * K;
     const size_t bw = (size_t)(K / 32) * N;
 
+    float8 acc[MB][NB] = {0};
+#ifdef BC8_REGISTER
+    if (m0 >= M || n0 >= N) return;
+    bc8_register_down(Aq, SA, B, S, G, row0, M, N, K, m0, n0, 1.0f, acc);
+#else
+    __local uchar lut[256];
+    __local uint slm[2 * WG_COLS * UNIT_DW];
+    build_lut8(lut);
     uint off[DN_UPS], rank[DN_UPS];
     for (int t = 0; t < DN_UPS; ++t) {
         const int u = sg + t * NSG, n = nwg + 16 * u;
         off[t] = u < WG_COLS && n < N ? B[bw + n + lane] : 0u;
         rank[t] = 0u;
     }
-    float8 acc[MB][NB];
-    for (int i = 0; i < MB; ++i)
-        for (int j = 0; j < NB; ++j) acc[i][j] = 0.0f;
 
     for (int s = 0; s < K / GS; ++s) {
         __local uint *buf = slm + (s & 1) * WG_COLS * UNIT_DW;
@@ -191,6 +312,14 @@ __kernel void bitcos_i8_moe_down_combine_wg(const __global int *meta, const __gl
         if (m0 < M) {
             float sb[NB];
             for (int j = 0; j < NB; ++j) sb[j] = e4m3_to_float(e4m3_byte_2d(S, N, K, n0 + 16 * j, s));
+#if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+            short8 activation[MB][4];
+            float inverse[MB][8];
+#pragma unroll
+            for (int row = 0; row < MB; ++row)
+                bc8_a(Aq, SA, G, row0, M, K, m0 + 8 * row, s, activation[row], inverse[row]);
+            bc8_accumulate(activation, inverse, buf + (sg % WG_N) * NB * UNIT_DW, sb, acc);
+#else
 #pragma unroll
             for (int i = 0; i < MB; ++i) {
                 short8 aq[4];
@@ -201,9 +330,11 @@ __kernel void bitcos_i8_moe_down_combine_wg(const __global int *meta, const __gl
                     for (int r = 0; r < 8; ++r) acc[i][j][r] += f[r] * (sb[j] * inv[r]);
                 }
             }
+#endif
         }
     }
 
+#endif
     for (int i = 0; i < MB; ++i)
         for (int r = 0; r < 8; ++r) {
             const int row = m0 + 8 * i + r;
@@ -225,24 +356,26 @@ __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void bitcos_i8_moe_down_y_wg(const __global int *meta, const __global char *Hq, const __global dt *SA,
         const __global uint *B_all, const __global uint *O, const __global uchar *S_all, __global ct *Y, int G, int N,
         int K) {
-    __local uchar lut[256];
-    __local uint slm[2 * WG_COLS * UNIT_DW];
-    build_lut8(lut);
     BC8_TILE
     const __global uint *B = B_all + O[e];
     const __global uchar *S = S_all + (size_t)e * E4M3_S_BYTES(K, N);
     const __global char *Aq = Hq + (size_t)row0 * K;
     const size_t bw = (size_t)(K / 32) * N;
 
+    float8 acc[MB][NB] = {0};
+#ifdef BC8_REGISTER
+    if (m0 >= M || n0 >= N) return;
+    bc8_register_down(Aq, SA, B, S, G, row0, M, N, K, m0, n0, SCALE_MUL, acc);
+#else
+    __local uchar lut[256];
+    __local uint slm[2 * WG_COLS * UNIT_DW];
+    build_lut8(lut);
     uint off[DN_UPS], rank[DN_UPS];
     for (int t = 0; t < DN_UPS; ++t) {
         const int u = sg + t * NSG, n = nwg + 16 * u;
         off[t] = u < WG_COLS && n < N ? B[bw + n + lane] : 0u;
         rank[t] = 0u;
     }
-    float8 acc[MB][NB];
-    for (int i = 0; i < MB; ++i)
-        for (int j = 0; j < NB; ++j) acc[i][j] = 0.0f;
 
     for (int s = 0; s < K / GS; ++s) {
         __local uint *buf = slm + (s & 1) * WG_COLS * UNIT_DW;
@@ -254,6 +387,14 @@ __kernel void bitcos_i8_moe_down_y_wg(const __global int *meta, const __global c
         if (m0 < M) {
             float sb[NB];
             for (int j = 0; j < NB; ++j) sb[j] = e4m3_to_float(e4m3_byte_2d(S, N, K, n0 + 16 * j, s)) * SCALE_MUL;
+#if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+            short8 activation[MB][4];
+            float inverse[MB][8];
+#pragma unroll
+            for (int row = 0; row < MB; ++row)
+                bc8_a(Aq, SA, G, row0, M, K, m0 + 8 * row, s, activation[row], inverse[row]);
+            bc8_accumulate(activation, inverse, buf + (sg % WG_N) * NB * UNIT_DW, sb, acc);
+#else
 #pragma unroll
             for (int i = 0; i < MB; ++i) {
                 short8 aq[4];
@@ -264,10 +405,12 @@ __kernel void bitcos_i8_moe_down_y_wg(const __global int *meta, const __global c
                     for (int r = 0; r < 8; ++r) acc[i][j][r] += f[r] * (sb[j] * inv[r]);
                 }
             }
+#endif
         }
     }
 
     if (m0 >= M) return;
+#endif
     __global ct *Ys = Y + (size_t)row0 * N;
     for (int i = 0; i < MB; ++i)
         for (int j = 0; j < NB; ++j) epi_store8x16(Ys, 0, 0, M, N, m0 + 8 * i, n0 + 16 * j, acc[i][j]);

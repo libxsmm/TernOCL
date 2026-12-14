@@ -13,8 +13,8 @@
 //   Aq : int8 [M, K] (QMODE 0 only)
 //
 // DT is fp16, or bf16 with -DBF16 (xetla's fp16 / bf16 variants).
-// B never gets unpacked: the DPAS takes it natively (s8 x s2,
-// intel_sub_group_i8_i2_matrix_mad_k32). Per lane (= column) the int2 B
+// Native s8 x s2 by default; for Xe3P use -DINT2_VIA_SHFL (register LUT) or -DINT2_VIA_S8 (arithmetic).
+// Per lane (= column) the int2 B
 // operand is two consecutive words of the layout above, i.e. K = 32.
 // int32 accumulation within a 128-group, fp32 rescale per group, DT store.
 //
@@ -205,12 +205,85 @@ inline void load_a(const __global dt *A, const __global char *Aq,
     }
 }
 
+#if defined(INT2_VIA_S8) && defined(INT2_VIA_SHFL)
+#error "Select only one S2 expansion path"
+#endif
+#ifdef INT2_VIA_SHFL
+inline uint s2_table() {
+    // Each nibble indexes two signed bytes; both halves of a LUT lane must match.
+    const uint index = get_sub_group_local_id();
+    const uint low = (index & 1u) | ((index & 2u) * 127u);
+    const uint high = ((index >> 2) & 1u) | (((index >> 2) & 2u) * 127u);
+    const uint entry = low | (high << 8);
+    return entry * 0x10001u;
+}
+#define S2_LOOKUP(offset, word, byte) \
+    "shfl_idx4 (M1_NM, 16) Out." #offset " LUT(0,0)<1;1,0> Index(" #word "," #byte ")<4;1,0>\n"
+#define S2_EVEN(first, second) \
+    S2_LOOKUP(0, first, 0) S2_LOOKUP(64, first, 1) S2_LOOKUP(128, first, 2) S2_LOOKUP(192, first, 3) \
+    S2_LOOKUP(256, second, 0) S2_LOOKUP(320, second, 1) S2_LOOKUP(384, second, 2) S2_LOOKUP(448, second, 3)
+#define S2_ODD(first, second) \
+    S2_LOOKUP(512, first, 0) S2_LOOKUP(576, first, 1) S2_LOOKUP(640, first, 2) S2_LOOKUP(704, first, 3) \
+    S2_LOOKUP(768, second, 0) S2_LOOKUP(832, second, 1) S2_LOOKUP(896, second, 2) S2_LOOKUP(960, second, 3)
+inline int8 lookup_pairs(uint table, uint2 indices) {
+    int8 operand;
+    __asm__("{\n"
+            ".decl Out v_type=G type=ud num_elts=128 align=GRF alias=<%0,0>\n"
+            ".decl LUT v_type=G type=ud num_elts=16 align=GRF alias=<%1,0>\n"
+            ".decl Index v_type=G type=ub num_elts=128 align=GRF alias=<%2,0>\n"
+            S2_EVEN(0, 1)
+            "}\n" : "=rw"(operand) : "rw"(table), "rw"(indices));
+    return operand;
+}
+#endif
+#if defined(INT2_VIA_S8) || defined(INT2_VIA_SHFL)
+inline int8 expand_s2(int2 packed) {
+#ifdef INT2_VIA_SHFL
+    return lookup_pairs(s2_table(), as_uint2(packed));
+#else
+    int8 operand;
+#pragma unroll
+    for (int word = 0; word < 2; ++word) {
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            const uint codes = as_uint(packed[word]) >> (8 * chunk);
+            const uint pairs = ((codes & 255u) * 0x1001u) & 0x000f000fu;
+            const uint bytes = (pairs | (pairs << 6)) & 0x03030303u;
+            operand[4 * word + chunk] = as_int((bytes & 0x01010101u) | ((bytes & 0x02020202u) * 127u));
+        }
+    }
+    return operand;
+#endif
+}
+#define INT2_MAD(act, weights, sum) intel_sub_group_i8_i8_matrix_mad_k32(act, expand_s2(weights), sum)
+#else
+#define INT2_MAD intel_sub_group_i8_i2_matrix_mad_k32
+#endif
+
 inline fa_t step(fa_t acc, const __private uint *w, float sb,
         const __private a_t *aq, const __private float *inv) {
     ia_t ia = 0;
+#if defined(INT2_VIA_SHFL) && !defined(INT2_SINGLE_BUFFER) && SGM == 1
+    const uint8 packed = vload8(0, w);
+    const uint table = s2_table();
+    __asm__("{\n"
+            ".decl Out v_type=G type=ud num_elts=256 align=GRF\n"
+            ".decl LUT v_type=G type=ud num_elts=16 align=GRF alias=<%1,0>\n"
+            ".decl Index v_type=G type=ub num_elts=512 align=GRF alias=<%2,0>\n"
+            ".decl A0 v_type=G type=ud num_elts=8 align=GRF alias=<%3,0>\n"
+            ".decl A1 v_type=G type=ud num_elts=8 align=GRF alias=<%4,0>\n"
+            ".decl A2 v_type=G type=ud num_elts=8 align=GRF alias=<%5,0>\n"
+            ".decl A3 v_type=G type=ud num_elts=8 align=GRF alias=<%6,0>\n"
+            S2_EVEN(0, 1) "dpas.s8.s8.8.1 (M1_NM, 16) %0.0 %%null.0 Out.0 A0(0,0)\n"
+            S2_ODD(2, 3)  "dpas.s8.s8.8.1 (M1_NM, 16) %0.0 %0.0 Out.512 A1(0,0)\n"
+            S2_EVEN(4, 5) "dpas.s8.s8.8.1 (M1_NM, 16) %0.0 %0.0 Out.0 A2(0,0)\n"
+            S2_ODD(6, 7)  "dpas.s8.s8.8.1 (M1_NM, 16) %0.0 %0.0 Out.512 A3(0,0)\n"
+            "}\n" : "=rw"(ia) : "rw"(table), "rw"(packed), "rw"(aq[0]), "rw"(aq[1]), "rw"(aq[2]), "rw"(aq[3]));
+#else
 #pragma unroll
     for (int c = 0; c < 4; ++c)
-        ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c], (int2)(w[2 * c], w[2 * c + 1]), ia);
+        ia = INT2_MAD(aq[c], (int2)(w[2 * c], w[2 * c + 1]), ia);
+#endif
     const fa_t fi = CVT_F(ia);
 #pragma unroll
     for (int r = 0; r < SGM; ++r) EL(acc, r) += EL(fi, r) * (sb * inv[r]);
@@ -253,6 +326,7 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
 #pragma unroll
             for (int u = 0; u < U; ++u) acc = step(acc, w[u], sb[u], aq[u], inv[u]);
         }
+#if U > 1
         for (; s < s_end; ++s) {
             uint w[8];
             a_t aq[4];
@@ -263,6 +337,7 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
             load_a(A, Aq, SA, M, K, m0, s, aq, inv);
             acc = step(acc, w, sb, aq, inv);
         }
+#endif
     }
 
 #if LS > 1
@@ -309,6 +384,39 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
 #endif
 #define MB (MT_M / 8)
 #define NB (MT_N / 16)
+
+#if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+#if NB > 2
+#define INT2_STREAM_B
+inline void stream_s2_tile(const uint words[NB][8], const short8 activation[MB][4], const float8 inverse[MB],
+    const float scales[NB], float8 accum[MB][NB]) {
+#pragma unroll
+    for (int column = 0; column < NB; ++column) {
+    int8 dot[MB];
+#pragma unroll
+    for (int row = 0; row < MB; ++row) dot[row] = 0;
+#pragma unroll
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        const int8 operand = expand_s2((int2)(words[column][2 * chunk], words[column][2 * chunk + 1]));
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][chunk], operand, dot[row]);
+    }
+#pragma unroll
+    for (int row = 0; row < MB; ++row)
+        accum[row][column] += convert_float8(dot[row]) * (scales[column] * inverse[row]);
+    }
+}
+#else
+inline void expand_s2_tile(const uint words[NB][8], int8 expanded[NB][4]) {
+#pragma unroll
+    for (int column = 0; column < NB; ++column)
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk)
+            expanded[column][chunk] = expand_s2((int2)(words[column][2 * chunk], words[column][2 * chunk + 1]));
+}
+#endif
+#endif
 
 // lane l gets SA[s, m + l] with one 2D read (pad columns past M are junk)
 inline float load_sa(const __global dt *SA, int M, int K, int m, int s) {
@@ -367,6 +475,13 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
             LOAD_SB(t, s)
             for (int j = 0; j < NB; ++j) sb[j] = SB_CVT(t[j], s);
         }
+    #ifdef INT2_STREAM_B
+        short8 activation[MB][4];
+        float8 inverse[MB];
+    #elif defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+        int8 expanded[NB][4];
+        expand_s2_tile(w, expanded);
+    #endif
 #pragma unroll
         for (int i = 0; i < MB; ++i) {
             const int mr = m0 + 8 * i;
@@ -392,18 +507,30 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
             const float invl = native_recip(sal) * INV_FOLD;
             for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
 #endif
+#ifdef INT2_STREAM_B
+            for (int chunk = 0; chunk < 4; ++chunk) activation[i][chunk] = aq[chunk];
+            inverse[i] = vload8(0, inv);
+#else
             // the NB column-block chains interleaved explicitly (c outer): IGC otherwise may issue each
             // 4-deep chain back to back (FP8S build: 4.6 vs 3.7 ms)
             int8 ia[NB];
             for (int j = 0; j < NB; ++j) ia[j] = 0;
             for (int c = 0; c < 4; ++c)
                 for (int j = 0; j < NB; ++j)
-                    ia[j] = intel_sub_group_i8_i2_matrix_mad_k32(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia[j]);
+#if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+                    ia[j] = intel_sub_group_i8_i8_matrix_mad_k32(aq[c], expanded[j][c], ia[j]);
+#else
+                    ia[j] = INT2_MAD(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia[j]);
+#endif
             for (int j = 0; j < NB; ++j) {
                 const float8 fi = convert_float8(ia[j]);
                 for (int r = 0; r < 8; ++r) acc[i][j][r] += fi[r] * (sb[j] * inv[r]);
             }
+#endif
         }
+#ifdef INT2_STREAM_B
+        stream_s2_tile(w, activation, inverse, sb, acc);
+#endif
     }
 
     for (int i = 0; i < MB; ++i)

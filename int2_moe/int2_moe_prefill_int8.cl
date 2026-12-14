@@ -140,6 +140,13 @@ __kernel void int2_moe_gemm_mt_i8(const __global int *meta, const __global dt *A
             }
             for (int j = 0; j < NB; ++j) sb[j] = TOF(t[j]);
         }
+        #ifdef INT2_STREAM_B
+            short8 activation[MB][4];
+            float8 inverse[MB];
+        #elif defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+            int8 expanded[NB][4];
+            expand_s2_tile(w, expanded);
+        #endif
 #pragma unroll
         for (int i = 0; i < MB; ++i) {
             const int mr = m0 + 8 * i;
@@ -166,15 +173,26 @@ __kernel void int2_moe_gemm_mt_i8(const __global int *meta, const __global dt *A
 #endif
             const float invl = native_recip(sal);
             for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
+#ifdef INT2_STREAM_B
+            for (int chunk = 0; chunk < 4; ++chunk) activation[i][chunk] = aq[chunk];
+            inverse[i] = vload8(0, inv);
+#else
             for (int j = 0; j < NB; ++j) {
                 int8 ia = 0;
                 for (int c = 0; c < 4; ++c)
-                    ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c],
-                            (int2)(w[j][2 * c], w[j][2 * c + 1]), ia);
+            #if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
+                        ia = intel_sub_group_i8_i8_matrix_mad_k32(aq[c], expanded[j][c], ia);
+            #else
+                        ia = INT2_MAD(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia);
+            #endif
                 const float8 fi = convert_float8(ia);
                 for (int r = 0; r < 8; ++r) acc[i][j][r] += fi[r] * (sb[j] * inv[r]);
             }
+#endif
         }
+#ifdef INT2_STREAM_B
+        stream_s2_tile(w, activation, inverse, sb, acc);
+#endif
     }
 
     for (int i = 0; i < MB; ++i)
