@@ -46,6 +46,7 @@ struct RunConfig {
     int m = 1, n = 4096, k = 4096, iters = 50;
     double z = 0.40;
     bool validate = true, distinct_sets = false, sign_il = false;
+    int fixed_bytes = 0;
     int num_sets = 0;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0;  // 0 = default
@@ -132,9 +133,52 @@ static void default_tiles(RunConfig &c) {
     while (c.ls > 1 && c.k % (64 * c.ls)) c.ls /= 2;
 }
 
+static Bitcos pack_fixed(const Bitcos &source, int bytes) {
+    const int depth = source.K, columns = source.N;
+    Bitcos packed{depth, columns, {}, {}};
+    packed.buf.resize((size_t)(depth / 64) * columns * bytes / sizeof(uint32_t));
+    const int bits = bytes == 14 ? 7 : 8;
+#pragma omp parallel
+    {
+        std::vector<int8_t> codes(depth);
+#pragma omp for schedule(static)
+        for (int column = 0; column < columns; ++column) {
+            bitcos_decode_col(source, column, codes.data());
+            for (int start = 0; start < depth; start += 64) {
+                uint32_t words[4] = {};
+                for (int group = 0; group < (bytes == 13 ? 13 : 16); ++group) {
+                    const auto *values = codes.data() + start + group * 4;
+                    const unsigned low = 4 + values[0] + 3 * values[1];
+                    const unsigned high = 4 + values[2] + 3 * values[3];
+                    unsigned code = low + high * (bytes == 16 ? 16 : 9);
+                    if (bytes == 13 && group < 12) code += 81 * (codes[start + 52 + group] + 1);
+                    const int shift = group * bits, word = shift / 32, offset = shift % 32;
+                    words[word] |= code << offset;
+                    if (bits == 7 && offset > 25) words[word + 1] |= code >> (32 - offset);
+                }
+                const int full = bytes / 4;
+                for (int word = 0; word < full; ++word)
+                    packed.buf[((size_t)(start / 64) * full + word) * columns + column] = words[word];
+                if (bytes == 14)
+                    packed.buf[((size_t)(depth / 64) * 3 + start / 128) * columns + column] |= words[3] << (start % 128 / 4);
+                if (bytes == 13) {
+                    auto *tail = reinterpret_cast<uint8_t *>(packed.buf.data() + (size_t)(depth / 64) * 3 * columns);
+                    tail[(size_t)(start / 64) * columns + column] = words[3];
+                }
+            }
+        }
+    }
+    return packed;
+}
+
 static void run(RunConfig cfg) {
     const int M = cfg.m, N = cfg.n, K = cfg.k;
     default_tiles(cfg);
+    if (cfg.fixed_bytes && ((cfg.fixed_bytes != 13 && cfg.fixed_bytes != 14 && cfg.fixed_bytes != 16)
+            || cfg.mt_m || cfg.sign_il || M != 1 || cfg.sgm != 1)) {
+        std::cerr << "--fixed-bytes 13|14|16 requires M=1 GEMV without --sign-il\n";
+        std::exit(1);
+    }
     if (K % kGS || N % 16 || K % (64 * cfg.ls)) {
         std::cerr << "need K % 128 == 0, N % 16 == 0 and K % (64 * LS) == 0\n";
         std::exit(1);
@@ -176,6 +220,8 @@ static void run(RunConfig cfg) {
                         : std::string())
             + cfg.epi.opts() + " -I " + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1)
             + ". " + cfg.extra_opts;
+    if (cfg.fixed_bytes) opts += " -DFIXED_BYTES=" + std::to_string(cfg.fixed_bytes);
+    if (cfg.fixed_bytes == 16) opts += " -DBITCOS_SHFL";
     err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS || cfg.print_build_log) {
         size_t len = 0;
@@ -205,17 +251,18 @@ static void run(RunConfig cfg) {
         // positive E4M3 codes 0x30..0x57: 0.5 .. 15 (exponents 6..10)
         for (size_t i = 0; i < size_s; ++i) S[i] = (uint8_t)(0x30 + sgen() % 0x28);
         B = bitcos_random(K, N, cfg.z, seed++);
-        if (cfg.sign_il) BI = bitcos_interleave_signs(B);
-        SR = bitcos_slice_ranks(B, cfg.ls);
+        if (cfg.fixed_bytes) BI = pack_fixed(B, cfg.fixed_bytes);
+        else if (cfg.sign_il) BI = bitcos_interleave_signs(B);
+        if (!cfg.fixed_bytes) SR = bitcos_slice_ranks(B, cfg.ls);
         if (SR.empty()) SR.assign(1, 0);
         fill_epilogue_inputs(ep, Oth, Bias, M, N, egen);
     };
     fill();
-    const Bitcos &BD = cfg.sign_il ? BI : B;
+    const Bitcos &BD = (cfg.sign_il || cfg.fixed_bytes) ? BI : B;
     const double wbytes_set = (double)BD.bytes() + size_s;
     const int sets = cfg.num_sets > 0 ? cfg.num_sets
                                       : std::max(1, (int)std::ceil(cfg.weights_gib * (1 << 30) / wbytes_set));
-    std::cout << "BITCOS: measured z " << std::setprecision(4) << bitcos_zero_density(B) << ", "
+    std::cout << (cfg.fixed_bytes ? "Fixed ternary: measured z " : "BITCOS: measured z ") << std::setprecision(4) << bitcos_zero_density(B) << ", "
               << 8.0 * BD.bytes() / ((double)K * N) << " bits/weight (+scales)" << (cfg.sign_il ? ", sign-interleaved" : "")
               << "; weights "
               << wbytes_set / (1 << 20) << " MiB/set, " << sets << " distinct sets -> " << std::fixed
@@ -398,6 +445,7 @@ int main(int argc, char **argv) {
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sign-il") cfg.sign_il = true;
+        else if (a == "--fixed-bytes" && i + 1 < argc) cfg.fixed_bytes = ival(i);
         else if (a == "--sgm" && i + 1 < argc) cfg.sgm = ival(i);
         else if (a == "--nsg" && i + 1 < argc) cfg.nsg = ival(i);
         else if (a == "--wgn" && i + 1 < argc) cfg.nsg = ival(i) / 16;
@@ -421,7 +469,8 @@ int main(int argc, char **argv) {
             std::cout << "Usage: " << argv[0]
                       << " [--m M] [--n N] [--k K] [--z Z] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L]\n"
-                         "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--sign-il] [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
+                         "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--sign-il | --fixed-bytes 13|14|16]\n"
+                         "       [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
                          "       [--postop 0|1|2|3|4] [--out-f32] [--trace file] [--pace-ms MS] [--nowait]\n";
             return a == "-h" || a == "--help" ? 0 : 1;
         }
