@@ -235,6 +235,18 @@ inline int8 lookup_pairs(uint table, uint2 indices) {
             "}\n" : "=rw"(operand) : "rw"(table), "rw"(indices));
     return operand;
 }
+#ifdef INT2_PAIR_K
+inline int16 lookup_two_chunks(uint table, uint4 indices) {
+    int16 operands;
+    __asm__("{\n"
+            ".decl Out v_type=G type=ud num_elts=256 align=GRF alias=<%0,0>\n"
+            ".decl LUT v_type=G type=ud num_elts=16 align=GRF alias=<%1,0>\n"
+            ".decl Index v_type=G type=ub num_elts=256 align=GRF alias=<%2,0>\n"
+            S2_EVEN(0, 1) S2_ODD(2, 3)
+            "}\n" : "=rw"(operands) : "rw"(table), "rw"(indices));
+    return operands;
+}
+#endif
 #endif
 #if defined(INT2_VIA_S8) || defined(INT2_VIA_SHFL)
 inline int8 expand_s2(int2 packed) {
@@ -384,27 +396,101 @@ __kernel void int2_int8_gemv(const __global dt *A, const __global char *Aq,
 #endif
 #define MB (MT_M / 8)
 #define NB (MT_N / 16)
+#if defined(INT2_UNSCALED) && !defined(INT2_PAIR_K) && !defined(INT2_PREPACK)
+#error Use INT2_PAIR_K or prepacked weights for the unscaled control
+#endif
 
+#if defined(INT2_PAIR_K) && (!defined(INT2_VIA_SHFL) || defined(INT2_PANEL) || defined(INT2_SLM))
+#error INT2_PAIR_K requires register LUT expansion
+#endif
+#if defined(INT2_SLM) && !defined(INT2_VIA_SHFL) && !defined(INT2_VIA_S8)
+#error INT2_SLM requires INT2_VIA_SHFL or INT2_VIA_S8
+#endif
 #if defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
-#if NB > 2
+#if defined(INT2_SLM) && (defined(INT2_PANEL) || (NB * 4) % WG_M != 0)
+#error INT2_SLM requires an integral number of chunks per M subgroup and no INT2_PANEL
+#endif
+#if NB > 2 || defined(INT2_PANEL) || defined(INT2_SLM) || defined(INT2_STREAM_ROWS) || defined(INT2_PAIR_K)
 #define INT2_STREAM_B
-inline void stream_s2_tile(const uint words[NB][8], const short8 activation[MB][4], const float8 inverse[MB],
+inline void stream_s2_tile(
+#ifdef INT2_SLM
+    const __local uint *shared,
+#elif defined(INT2_PANEL)
+    const __global uint *panel, int width, int height, int panel_n, int step_index,
+#else
+    const uint words[NB][8],
+#endif
+    const short8 activation[MB][4], const float8 inverse[MB],
     const float scales[NB], float8 accum[MB][NB]) {
 #pragma unroll
     for (int column = 0; column < NB; ++column) {
     int8 dot[MB];
 #pragma unroll
-    for (int row = 0; row < MB; ++row) dot[row] = 0;
+    for (int row = 0; row < MB; ++row)
+#ifdef INT2_UNSCALED
+        dot[row] = as_int8(accum[row][column]);
+#else
+        dot[row] = 0;
+#endif
+#if defined(INT2_LONG_K) && (defined(INT2_PAIR_K) || defined(INT2_PREPACK))
+#ifdef INT2_PREPACK
+    uint data[4][8];
+#pragma unroll
+    for (int chunk = 0; chunk < 4; ++chunk)
+        intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)panel, width * 4,
+                height, width * 4, (int2)(panel_n + 16 * column, step_index * 32 + chunk * 8), data[chunk]);
+    const int16 first = as_int16((uint16)(vload8(0, data[0]), vload8(0, data[1])));
+    const int16 second = as_int16((uint16)(vload8(0, data[2]), vload8(0, data[3])));
+#else
+    const int16 first = lookup_two_chunks(s2_table(), vload4(0, words[column]));
+    const int16 second = lookup_two_chunks(s2_table(), vload4(1, words[column]));
+#endif
+#pragma unroll
+    for (int row = 0; row < MB; ++row) {
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][0], first.lo, dot[row]);
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][1], first.hi, dot[row]);
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][2], second.lo, dot[row]);
+        dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][3], second.hi, dot[row]);
+    }
+#elif defined(INT2_PAIR_K)
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const int16 operands = lookup_two_chunks(s2_table(), vload4(pair, words[column]));
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+            dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][2 * pair], operands.lo, dot[row]);
+#pragma unroll
+        for (int row = 0; row < MB; ++row)
+            dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][2 * pair + 1], operands.hi, dot[row]);
+    }
+#else
 #pragma unroll
     for (int chunk = 0; chunk < 4; ++chunk) {
+    #ifdef INT2_SLM
+        int8 operand;
+    #pragma unroll
+        for (int word = 0; word < 8; ++word)
+            operand[word] = shared[((column * 4 + chunk) * 8 + word) * 16 + get_sub_group_local_id()];
+    #elif defined(INT2_PANEL)
+        uint data[8];
+        intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)panel, width * 4,
+            height, width * 4, (int2)(panel_n + 16 * column, step_index * 32 + chunk * 8), data);
+        const int8 operand = as_int8(vload8(0, data));
+    #else
         const int8 operand = expand_s2((int2)(words[column][2 * chunk], words[column][2 * chunk + 1]));
+    #endif
 #pragma unroll
         for (int row = 0; row < MB; ++row)
         dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][chunk], operand, dot[row]);
     }
+#endif
 #pragma unroll
     for (int row = 0; row < MB; ++row)
+#ifdef INT2_UNSCALED
+        accum[row][column] = as_float8(dot[row]);
+#else
         accum[row][column] += convert_float8(dot[row]) * (scales[column] * inverse[row]);
+#endif
     }
 }
 #else
@@ -427,16 +513,122 @@ inline float load_sa(const __global dt *SA, int M, int K, int m, int s) {
 }
 
 #if !defined(TERNOCL_SELECT_KERNELS) || defined(TERNOCL_KERNEL_INT2_INT8_GEMM_MT)
+#ifdef INT2_PANEL
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void expand_panel(const __global uint *packed, __global uint *panel,
+        int N, int offset, int width) {
+    const int column = get_global_id(0);
+    const int chunk = get_global_id(1);
+#ifdef INT2_PLAIN_I8
+    if (column >= N / 4) return;
+    const uint4 codes = vload4(column, packed + (size_t)chunk * N);
+#pragma unroll
+    for (int index = 0; index < 16; ++index) {
+        const uint4 values = (codes >> (2 * index)) & 3u;
+        const uchar4 bytes = convert_uchar4((values ^ 2u) - 2u);
+        panel[(size_t)(16 * chunk + index) * (N / 4) + column] = as_uint(bytes);
+    }
+#else
+    const int column_global = offset + column;
+    int2 codes = 0;
+    if (column_global < N) {
+        codes.s0 = packed[(size_t)(2 * chunk) * N + column_global];
+        codes.s1 = packed[(size_t)(2 * chunk + 1) * N + column_global];
+    }
+    const int8 expanded = expand_s2(codes);
+#pragma unroll
+    for (int word = 0; word < 8; ++word)
+        panel[(size_t)(8 * chunk + word) * width + column] = expanded[word];
+#endif
+}
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
         const __global dt *SA, const __global uint *B,
-        const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
+        const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K
+#ifdef INT2_PANEL
+        , int offset, int width
+#endif
+        ) {
     const int sg = get_sub_group_id();
+#ifdef INT2_PLAIN_I8
+    const int m0 = (get_group_id(0) * WG_M + sg / WG_N) * MT_M;
+    const int panel_n = (get_group_id(1) * WG_N + sg % WG_N) * MT_N;
+#else
     const int m0 = (get_group_id(1) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    const int panel_n = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+#endif
+#ifdef INT2_PANEL
+    const int n0 = offset + panel_n;
+#else
+    const int n0 = panel_n;
+#endif
+#if defined(INT2_PAIR_K) || defined(INT2_PREPACK)
+    if (m0 >= M || n0 >= N) return;
+#endif
 
     float8 acc[MB][NB];
+    #ifdef INT2_PLAIN_I8
+    #if defined(INT2_WIDE) && (NB != 4 || (MB != 4 && MB != 5))
+    #error INT2_WIDE requires a 32x64 or 40x64 tile
+    #endif
+        int8 dots[MB][NB] = {0};
+        for (int step_index = 0; step_index < K / 32; ++step_index) {
+        #if PF > 0
+            if (step_index + PF < K / 32)
+                for (int column = 0; column < NB; ++column)
+                intel_sub_group_2d_block_prefetch_8b_32r16x1c((__global void *)B, N, K, N,
+                    (int2)(n0 + column * 16, (step_index + PF) * 32));
+        #endif
+        #if PFA > 0
+            if (step_index + PFA < K / 32)
+                for (int row = 0; row < MB; ++row)
+                intel_sub_group_2d_block_prefetch_16b_8r16x1c((__global void *)Aq, K, M, K,
+                    (int2)((step_index + PFA) * 16, m0 + row * 8));
+        #endif
+        short8 activations[MB];
+        #ifdef INT2_WIDE
+            uint weights[32];
+            intel_sub_group_2d_block_read_transform_8b_32r16x4c((__global void *)B, N, K, N,
+                (int2)(n0, step_index * 32), weights);
+            ushort rows[32];
+            intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)Aq, K, M, K,
+                (int2)(step_index * 16, m0), rows);
+            for (int row = 0; row < 4; ++row) activations[row] = as_short8(vload8(row, rows));
+        #if MB == 5
+            ushort tail[8];
+            intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)Aq, K, M, K,
+                (int2)(step_index * 16, m0 + 32), tail);
+            activations[4] = as_short8(vload8(0, tail));
+        #endif
+        #else
+    #pragma unroll
+        for (int row = 0; row < MB; ++row) {
+            ushort data[8];
+            intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)Aq, K, M, K,
+                (int2)(step_index * 16, m0 + row * 8), data);
+            activations[row] = as_short8(vload8(0, data));
+        }
+#endif
+    #pragma unroll
+        for (int column = 0; column < NB; ++column) {
+#ifdef INT2_WIDE
+            const int8 operand = as_int8(vload8(column, weights));
+#else
+            uint words[8];
+            intel_sub_group_2d_block_read_transform_8b_32r16x1c((__global void *)B, N, K, N,
+                (int2)(n0 + column * 16, step_index * 32), words);
+            const int8 operand = as_int8(vload8(0, words));
+#endif
+    #pragma unroll
+            for (int row = 0; row < MB; ++row)
+            dots[row][column] = intel_sub_group_i8_i8_matrix_mad_k32(activations[row], operand, dots[row][column]);
+        }
+        }
+        for (int row = 0; row < MB; ++row)
+        for (int column = 0; column < NB; ++column) acc[row][column] = convert_float8(dots[row][column]);
+    #else
     for (int i = 0; i < MB; ++i)
         for (int j = 0; j < NB; ++j) acc[i][j] = 0.0f;
 
@@ -464,23 +656,92 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
                     (int2)(n0 + 16 * j, SB_Y(s)), &t[j]); \
     }
 
+#ifdef INT2_SLM
+    __local uint buffers[2][WG_N][NB * 4 * 8 * 16];
+#endif
+#ifdef INT2_PIPE_SCALE
+#if !defined(INT2_PAIR_K) || QMODE != 0
+#error INT2_PIPE_SCALE requires paired LUT and QMODE 0
+#endif
+    ushort next_sb[NB];
+    LOAD_SB(next_sb, 0)
+    float next_sa[(MB + 1) / 2];
+#pragma unroll
+    for (int block = 0; block < (MB + 1) / 2; ++block)
+        next_sa[block] = load_sa(SA, M, K, m0 + 16 * block, 0);
+#endif
     for (int s = 0; s < K / GS; ++s) {
-        uint w[NB][8];
         float sb[NB];
+#ifdef INT2_PIPE_SCALE
+        float inverses[(MB + 1) / 2];
+#pragma unroll
+        for (int block = 0; block < (MB + 1) / 2; ++block) {
+            inverses[block] = native_recip(next_sa[block]) * INV_FOLD;
+            next_sa[block] = load_sa(SA, M, K, m0 + 16 * block, s + 1);
+        }
+        for (int column = 0; column < NB; ++column) sb[column] = SB_CVT(next_sb[column], s);
+        LOAD_SB(next_sb, (s + 1))
+#endif
+#if PF > 0 && defined(INT2_PREPACK)
+        if (s + PF < K / GS)
+            for (int column = 0; column < NB; ++column)
+                for (int chunk = 0; chunk < 4; ++chunk)
+                    intel_sub_group_2d_block_prefetch_32b_8r16x1c((__global void *)B, N * 4,
+                            K / 4, N * 4, (int2)(n0 + 16 * column, (s + PF) * 32 + chunk * 8));
+#endif
+#if PF > 0 && defined(INT2_PAIR_K)
+#ifdef INT2_COOP_PF
+    if (sg / WG_N == 0)
+#endif
+        if (s + PF < K / GS)
+            for (int column = 0; column < NB; ++column)
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((__global void *)B, N * 4,
+                        K / 16, N * 4, (int2)(n0 + 16 * column, (s + PF) * 8));
+#endif
+#if PFA > 0 && defined(INT2_PAIR_K) && QMODE == 0
+        if (s + PFA < K / GS)
+            for (int row = 0; row < MB; ++row)
+                for (int part = 0; part < 2; ++part)
+                    intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void *)Aq, K, M, K,
+                            (int2)((s + PFA) * GS / 2 + 32 * part, m0 + 8 * row));
+#endif
+#ifdef INT2_SLM
+        __local uint *shared = buffers[s & 1][sg % WG_N];
+        const int lane = get_sub_group_local_id();
+#pragma unroll
+        for (int part = 0; part < NB * 4 / WG_M; ++part) {
+            const int block = part * WG_M + sg / WG_N;
+            const int column = n0 + (block / 4) * 16 + lane;
+            const size_t base = (size_t)(s * 8 + (block % 4) * 2) * N + column;
+            int2 codes = 0;
+            if (column < N) codes = (int2)(B[base], B[base + N]);
+            const int8 expanded = expand_s2(codes);
+#pragma unroll
+            for (int word = 0; word < 8; ++word)
+                shared[(block * 8 + word) * 16 + lane] = expanded[word];
+        }
+#elif !defined(INT2_PANEL)
+        uint w[NB][8];
         for (int j = 0; j < NB; ++j)
             intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)B, N * 4,
                     K / 16, N * 4, (int2)(n0 + 16 * j, s * 8), w[j]);
+#endif
+#ifndef INT2_PIPE_SCALE
         {
             ushort t[NB];
             LOAD_SB(t, s)
             for (int j = 0; j < NB; ++j) sb[j] = SB_CVT(t[j], s);
         }
+#endif
     #ifdef INT2_STREAM_B
         short8 activation[MB][4];
         float8 inverse[MB];
     #elif defined(INT2_VIA_SHFL) || defined(INT2_VIA_S8)
         int8 expanded[NB][4];
         expand_s2_tile(w, expanded);
+    #endif
+    #if (defined(INT2_PAIR_K) || defined(INT2_PREPACK)) && QMODE == 0
+        float inverse_pair;
     #endif
 #pragma unroll
         for (int i = 0; i < MB; ++i) {
@@ -493,10 +754,19 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
                 intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)Aq, K, M, K,
                         (int2)(s * GS / 2 + 32 * h, mr), t[h]);
             for (int c = 0; c < 4; ++c) aq[c] = as_short8(vload8(0, &t[c / 2][8 * (c % 2)]));
+#if defined(INT2_PAIR_K) || defined(INT2_PREPACK)
+#ifdef INT2_PIPE_SCALE
+            inverse_pair = inverses[i / 2];
+#else
+            if (!(i & 1)) inverse_pair = native_recip(load_sa(SA, M, K, mr, s)) * INV_FOLD;
+#endif
+            for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(inverse_pair, (i & 1) * 8 + r);
+#else
             const float sal = load_sa(SA, M, K, mr, s);
             // rows >= M get inf here, but their int32 dot is 0 and the store clips them
             const float invl = native_recip(sal) * INV_FOLD;
             for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
+#endif
 #else
             uint a[4][8];
             for (int c = 0; c < 4; ++c)
@@ -528,13 +798,23 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
             }
 #endif
         }
-#ifdef INT2_STREAM_B
+#ifdef INT2_SLM
+    barrier(CLK_LOCAL_MEM_FENCE);
+    stream_s2_tile(shared, activation, inverse, sb, acc);
+#elif defined(INT2_PANEL)
+    stream_s2_tile(B, width, K / 4, panel_n, s, activation, inverse, sb, acc);
+#elif defined(INT2_STREAM_B)
         stream_s2_tile(w, activation, inverse, sb, acc);
 #endif
     }
 
+#endif
     for (int i = 0; i < MB; ++i)
-        for (int j = 0; j < NB; ++j)
+        for (int j = 0; j < NB; ++j) {
+#ifdef INT2_UNSCALED
+            acc[i][j] = convert_float8(as_int8(acc[i][j]));
+#endif
             epi_store8x16(C, Other, Bias, M, N, m0 + 8 * i, n0 + 16 * j, acc[i][j]);
+        }
 }
 #endif

@@ -11,6 +11,16 @@ TARGET = $(BUILD)/int2_int8_dpas_ocl
 
 all: $(TARGET) $(BUILD)/int2_int8_dpas.cl $(BUILD)/epilogue.clh $(BUILD)/e4m3.clh
 
+compare_27b: $(BUILD)/compare_27b $(BUILD)/int2_int8_dpas.cl $(BUILD)/epilogue.clh $(BUILD)/e4m3.clh
+
+compare_l0: $(BUILD)/compare_l0 $(BUILD)/int2_int8_dpas.cl $(BUILD)/epilogue.clh $(BUILD)/e4m3.clh
+
+$(BUILD)/compare_l0: main.cpp level_zero.hpp ../common/dt16.hpp ../common/epilogue.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DTERNOCL_LEVEL_ZERO $< -o $@ $(LDFLAGS) -lze_loader
+
+$(BUILD)/compare_27b: main.cpp ../common/dt16.hpp ../common/epilogue.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DTERNOCL_ONEDNN $< -o $@ $(LDFLAGS) -ldnnl
+
 $(TARGET): main.cpp ../common/dt16.hpp ../common/epilogue.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -27,4 +37,4 @@ $(BUILD):
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: all clean compare_27b compare_l0

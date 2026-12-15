@@ -20,6 +20,13 @@
 #include <CL/cl.h>
 
 #include <omp.h>
+#ifdef TERNOCL_LEVEL_ZERO
+#include "level_zero.hpp"
+#include <memory>
+#endif
+#ifdef TERNOCL_ONEDNN
+#include <oneapi/dnnl/dnnl.hpp>
+#endif
 
 #include <algorithm>
 #include <cfloat>
@@ -59,6 +66,12 @@ struct RunConfig {
     int qmode = 1;  // 0 upfront int8 A, 1 xetla scheme (scale pre-kernel, quantize in GEMM)
     bool validate = true, distinct_sets = false, fp8s = false;
     int num_sets = 0;
+    int panel_n = 0;
+    bool prepack_i8 = false;
+    bool plain_i8 = false;
+    bool unscaled = false;
+    bool onednn = false;
+    bool level_zero = false;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0, u = 0;  // GEMV kernel, 0 = default
     int mt_m = 0, mt_n = 128, wg_m = 8, wg_n = 2;  // large-M kernel
@@ -93,7 +106,7 @@ static void compute_scale_a(const dt16 *A, dt16 *SA, int M, int K) {
 
 // fp32 accumulator gold; the epilogue and output cast follow in epilogue_ref()
 static void compute_gold(const dt16 *A, const uint32_t *B, const dt16 *SA,
-        const dt16 *SB, float *C, int M, int K, int N) {
+        const dt16 *SB, float *C, int M, int K, int N, bool plain_i8) {
     const int groups = K / kGS;
     std::vector<int8_t> q((size_t)M * K);
 #pragma omp parallel for
@@ -106,6 +119,7 @@ static void compute_gold(const dt16 *A, const uint32_t *B, const dt16 *SA,
     for (int i = 0; i < M; ++i)
         for (int j = 0; j < N; ++j) {
             float acc = 0.0f;
+            int32_t raw = 0;
             for (int g = 0; g < groups; ++g) {
                 int32_t dot = 0;
                 for (int p = 0; p < kGS; ++p) {
@@ -113,11 +127,15 @@ static void compute_gold(const dt16 *A, const uint32_t *B, const dt16 *SA,
                     const uint32_t code = (B[(size_t)(ik / 16) * N + j] >> (2 * (ik % 16))) & 3u;
                     dot += (int)q[(size_t)i * K + ik] * code_to_value(code);
                 }
+                if (plain_i8) {
+                    raw += dot;
+                    continue;
+                }
                 const float sa = tof(SA[(size_t)g * ldsa(M) + i]);
                 const float inv = sa == 0.0f ? 0.0f : 1.0f / sa;
                 acc += (float)dot * (tof(SB[(size_t)g * N + j]) * inv);
             }
-            C[(size_t)i * N + j] = acc;
+            C[(size_t)i * N + j] = plain_i8 ? (float)raw : acc;
         }
 }
 
@@ -173,6 +191,37 @@ static void run(RunConfig cfg) {
     const bool mt = cfg.mt_m > 0 || M >= 64;
     if (mt && cfg.mt_m == 0) cfg.mt_m = 8;
     default_tiles(cfg);
+    const int tile_n = cfg.mt_n * cfg.wg_n;
+    if (cfg.level_zero && (!mt || cfg.qmode || cfg.epi.postop || cfg.prepack_i8 || cfg.panel_n || cfg.plain_i8 || cfg.onednn))
+        throw std::runtime_error("Level Zero replay requires dense QMODE 0 without post-op or prepacking");
+    if (cfg.onednn) cfg.plain_i8 = true;
+    if (cfg.unscaled) {
+        if (!mt || cfg.plain_i8 || cfg.panel_n || cfg.qmode || cfg.epi.postop || K > 65536) {
+            std::cerr << "--unscaled requires dense QMODE 0, K <= 65536, no post-op, panel or plain mode\n";
+            std::exit(1);
+        }
+        cfg.epi.out_f32 = true;
+        std::cout << "Diagnostic: unscaled INT32 dot, exact FP32 output\n";
+    }
+    if (cfg.plain_i8) {
+        if (cfg.qmode != 0 || cfg.epi.postop != 0 || K > 65536) {
+            std::cerr << "--plain-i8 requires --qmode 0, no post-op and K <= 65536\n";
+            std::exit(1);
+        }
+        cfg.prepack_i8 = true;
+        cfg.epi.out_f32 = true;
+        std::cout << (cfg.onednn ? "oneDNN s8:s8:s32" : "OpenCL s8:s8:f32") << " unscaled INT8 control\n";
+    }
+    if (cfg.prepack_i8 && (!mt || cfg.panel_n)) {
+        std::cerr << "--prepack-i8 requires dense GEMM without --panel-n\n";
+        std::exit(1);
+    }
+    if (cfg.panel_n && (!mt || cfg.panel_n < 0 || tile_n <= 0 || cfg.panel_n % tile_n)) {
+        std::cerr << "--panel-n requires dense GEMM and a positive multiple of MT_N * WG_N\n";
+        std::exit(1);
+    }
+    const int panel_width = cfg.panel_n ? std::min(cfg.panel_n, N) : N;
+    const int panels = cfg.panel_n ? 1 + (N - 1) / cfg.panel_n : 1;
 
     cl_platform_id plats[8];
     cl_uint np = 0;
@@ -216,6 +265,10 @@ static void run(RunConfig cfg) {
             + " -DWG_M=" + std::to_string(cfg.wg_m) + " -DWG_N=" + std::to_string(cfg.wg_n)
             + (mt ? " -cl-intel-256-GRF-per-thread" : "") + cfg.epi.opts() + " -I "
             + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1) + ". " + cfg.extra_opts;
+    if (cfg.panel_n || cfg.prepack_i8) opts += " -DINT2_PANEL -DINT2_VIA_SHFL";
+    if (cfg.prepack_i8) opts += " -DINT2_PREPACK";
+    if (cfg.plain_i8) opts += " -DINT2_PLAIN_I8";
+    if (cfg.unscaled) opts += " -DINT2_UNSCALED";
     err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS || cfg.print_build_log) {
         size_t len = 0;
@@ -229,6 +282,19 @@ static void run(RunConfig cfg) {
     CL_CHECK(err);
     cl_kernel kq = clCreateKernel(prog, "quant_a", &err);
     CL_CHECK(err);
+    cl_kernel expand = nullptr;
+    cl_mem panel = nullptr;
+    if (cfg.panel_n || cfg.prepack_i8) {
+        expand = clCreateKernel(prog, "expand_panel", &err);
+        CL_CHECK(err);
+        CL_CHECK(clSetKernelArg(expand, 2, sizeof(N), &N));
+        if (cfg.panel_n) {
+            panel = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)panel_width * K, nullptr, &err);
+            CL_CHECK(err);
+            CL_CHECK(clSetKernelArg(expand, 1, sizeof(panel), &panel));
+            std::cout << "INT8 panels: " << panels << " width " << panel_width << "\n";
+        }
+    }
 
     const size_t size_a = (size_t)M * K, size_b = (size_t)(K / 16) * N;
     const size_t size_c = (size_t)M * N, size_sb = (size_t)(K / kGS) * N;
@@ -238,9 +304,9 @@ static void run(RunConfig cfg) {
     const size_t size_sa = (size_t)(K / kGS) * ldsa(M);
     const Epilogue &ep = cfg.epi;
     const size_t os = ep.out_size();
-    const double bytes_set = size_a * 3.0 + size_b * 4.0 + size_c * (double)os + sb_dev + size_sa * 2.0
+        const double wbytes_set = size_b * (cfg.prepack_i8 ? 16.0 : 4.0) + sb_dev;
+        const double bytes_set = size_a * 3.0 + wbytes_set + size_c * (double)os + size_sa * 2.0
             + (ep.needs_other() ? size_c * 2.0 : 0.0) + (ep.needs_bias() ? N * (double)os : 0.0);
-    const double wbytes_set = size_b * 4.0 + sb_dev;
     int sets = cfg.num_sets > 0 ? cfg.num_sets
                                 : std::max(1, (int)std::ceil(cfg.weights_gib * (1 << 30) / wbytes_set));
     std::cout << "Per-set bytes: " << bytes_set / (1 << 20) << " MiB (weights " << wbytes_set / (1 << 20)
@@ -291,9 +357,15 @@ static void run(RunConfig cfg) {
     std::vector<float> acc_gold;
     auto make_gold = [&](std::vector<unsigned char> &g) {
         acc_gold.resize(size_c);
-        compute_gold(A.data(), B.data(), SA.data(), SB.data(), acc_gold.data(), M, K, N);
+        compute_gold(A.data(), B.data(), SA.data(), SB.data(), acc_gold.data(), M, K, N, cfg.plain_i8 || cfg.unscaled);
         g.resize(size_c * os);
         epilogue_ref(ep, acc_gold.data(), Oth.data(), Bias.data(), g.data(), M, N);
+        if (cfg.onednn) {
+            for (size_t index = 0; index < size_c; ++index) {
+                const int32_t expected = (int32_t)acc_gold[index];
+                std::memcpy(g.data() + index * sizeof(expected), &expected, sizeof(expected));
+            }
+        }
     };
     if (cfg.validate) make_gold(gold[0]);
 
@@ -345,12 +417,90 @@ static void run(RunConfig cfg) {
         local[0] = 16 * cfg.wg_n * cfg.wg_m;
         global[0] = ((N + tn - 1) / tn) * local[0];
         global[1] = (M + tm - 1) / tm;
+        if (cfg.plain_i8) {
+            global[0] = ((M + tm - 1) / tm) * local[0];
+            global[1] = (N + tn - 1) / tn;
+        }
     }
     const size_t qlocal[2] = {16, 1}, qglobal[2] = {(size_t)(K / kGS) * 16, (size_t)M};
+    if (cfg.prepack_i8) {
+        const int offset = 0;
+        const size_t grid[] = {cfg.plain_i8 ? ((size_t)N + 63) / 64 * 16 : (size_t)N,
+            (size_t)K / (cfg.plain_i8 ? 16 : 32)};
+        CL_CHECK(clSetKernelArg(expand, 3, sizeof(offset), &offset));
+        CL_CHECK(clSetKernelArg(expand, 4, sizeof(N), &N));
+        CL_CHECK(clSetKernelArg(kern, 11, sizeof(offset), &offset));
+        CL_CHECK(clSetKernelArg(kern, 12, sizeof(N), &N));
+        double setup_ns = 0;
+        for (auto &weights : dB) {
+            cl_mem expanded = clCreateBuffer(ctx, CL_MEM_READ_WRITE, (size_t)N * K, nullptr, &err);
+            CL_CHECK(err);
+            CL_CHECK(clSetKernelArg(expand, 0, sizeof(weights), &weights));
+            CL_CHECK(clSetKernelArg(expand, 1, sizeof(expanded), &expanded));
+            cl_event done;
+            CL_CHECK(clEnqueueNDRangeKernel(q, expand, 2, nullptr, grid, qlocal, 0, nullptr, &done));
+            CL_CHECK(clWaitForEvents(1, &done));
+            setup_ns += ev_ns(done);
+            clReleaseEvent(done);
+            clReleaseMemObject(weights);
+            weights = expanded;
+        }
+        std::cout << "INT8 prepack per set: " << setup_ns / sets / 1e6 << " ms, "
+                  << (double)N * K / (1 << 20) << " MiB\n";
+        clReleaseKernel(expand);
+        expand = nullptr;
+    }
     std::cout << "Global: {" << global[0] << ", " << global[1] << "} Local: {" << local[0]
               << ", " << local[1] << "}\n";
 
-    double gemm_ns = 0.0, pre_ns = 0.0, host_ms = 0.0;
+#ifdef TERNOCL_ONEDNN
+    dnnl::engine engine;
+    dnnl::stream stream;
+    dnnl::matmul matmul;
+    std::vector<std::unordered_map<int, dnnl::memory>> bindings;
+    if (cfg.onednn) {
+        using memory = dnnl::memory;
+        engine = dnnl::engine(dnnl::engine::kind::gpu, 0);
+        stream = dnnl::stream(engine, dnnl::stream::flags::in_order | dnnl::stream::flags::profiling);
+        const memory::desc src({M, K}, memory::data_type::s8, memory::format_tag::ab);
+        const memory::desc wei({K, N}, memory::data_type::s8, memory::format_tag::ab);
+        const memory::desc dst({M, N}, memory::data_type::s32, memory::format_tag::ab);
+        const dnnl::matmul::primitive_desc pd(engine, src, wei, dst);
+        std::cout << "oneDNN: " << pd.impl_info_str() << "\n";
+        matmul = dnnl::matmul(pd);
+        for (int set = 0; set < sets; ++set) {
+            auto stage = [&](const memory::desc &desc, cl_mem &buffer) {
+                memory target(desc, engine);
+                void *mapped = target.map_data();
+                CL_CHECK(clEnqueueReadBuffer(q, buffer, CL_TRUE, 0, desc.get_size(), mapped, 0, nullptr, nullptr));
+                target.unmap_data(mapped);
+                clReleaseMemObject(buffer);
+                buffer = nullptr;
+                return target;
+            };
+            CL_CHECK(clSetKernelArg(kq, 0, sizeof(cl_mem), &dA[set]));
+            CL_CHECK(clSetKernelArg(kq, 1, sizeof(cl_mem), &dSA[set]));
+            CL_CHECK(clSetKernelArg(kq, 2, sizeof(cl_mem), &dAq[set]));
+            CL_CHECK(clSetKernelArg(kq, 3, sizeof(int), &M));
+            CL_CHECK(clSetKernelArg(kq, 4, sizeof(int), &K));
+            CL_CHECK(clEnqueueNDRangeKernel(q, kq, 2, nullptr, qglobal, qlocal, 0, nullptr, nullptr));
+            clReleaseMemObject(dC[set]);
+            dC[set] = nullptr;
+            bindings.push_back({{DNNL_ARG_SRC, stage(src, dAq[set])},
+                    {DNNL_ARG_WEIGHTS, stage(wei, dB[set])}, {DNNL_ARG_DST, memory(dst, engine)}});
+        }
+    }
+#endif
+#ifdef TERNOCL_LEVEL_ZERO
+    std::unique_ptr<LevelZeroBench> replay;
+    if (cfg.level_zero) {
+        replay = std::make_unique<LevelZeroBench>(prog, dev, M, N, K);
+        for (int set = 0; set < sets; ++set)
+            replay->record(q, {dA[set], dAq[set], dSA[set], dB[set], dSB[set], dC[set]}, qglobal, global, local);
+    }
+#endif
+    double gemm_ns = 0.0, pre_ns = 0.0, host_ms = 0.0, expand_ns = 0.0;
+    std::vector<cl_event> conversions(panels), products(panels);
     int timed = 0;
     // BKM: warm up in rounds over all sets for >= g_warm_ms before timing
     const auto w0 = std::chrono::steady_clock::now();
@@ -359,7 +509,27 @@ static void run(RunConfig cfg) {
         if (it == warm && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < g_warm_ms)
             warm += sets;
         const int s = it % sets;
-        cl_event eq, e;
+    #ifdef TERNOCL_LEVEL_ZERO
+        if (replay) {
+            replay->run(s, pre_ns, gemm_ns, host_ms, it >= warm);
+            if (it >= warm) ++timed;
+            continue;
+        }
+    #endif
+#ifdef TERNOCL_ONEDNN
+        if (cfg.onednn) {
+            if (it == warm) dnnl::reset_profiling(stream);
+            const auto start = std::chrono::steady_clock::now();
+            matmul.execute(stream, bindings[s]);
+            stream.wait();
+            if (it >= warm) {
+                host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                ++timed;
+            }
+            continue;
+        }
+#endif
+        cl_event eq;
         auto t0 = std::chrono::high_resolution_clock::now();
         {
             CL_CHECK(clSetKernelArg(kq, 0, sizeof(cl_mem), &dA[s]));
@@ -369,28 +539,52 @@ static void run(RunConfig cfg) {
             CL_CHECK(clSetKernelArg(kq, 4, sizeof(int), &K));
             CL_CHECK(clEnqueueNDRangeKernel(q, kq, 2, nullptr, qglobal, qlocal, 0, nullptr, &eq));
         }
-        const cl_mem args[8] = {dA[s], dAq[s], dSA[s], dB[s], dSB[s], dC[s], dO[s], dBias[s]};
+        const cl_mem args[8] = {dA[s], dAq[s], dSA[s], panel ? panel : dB[s], dSB[s], dC[s], dO[s], dBias[s]};
         for (int a = 0; a < 8; ++a) CL_CHECK(clSetKernelArg(kern, a, sizeof(cl_mem), &args[a]));
         CL_CHECK(clSetKernelArg(kern, 8, sizeof(int), &M));
         CL_CHECK(clSetKernelArg(kern, 9, sizeof(int), &N));
         CL_CHECK(clSetKernelArg(kern, 10, sizeof(int), &K));
-        CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &e));
-        CL_CHECK(clWaitForEvents(1, &e));
+        if (expand) CL_CHECK(clSetKernelArg(expand, 0, sizeof(cl_mem), &dB[s]));
+        for (int part = 0; part < panels; ++part) {
+            if (expand) {
+                const int offset = part * panel_width, width = std::min(panel_width, N - offset);
+                const size_t grid[] = {(size_t)width, (size_t)K / 32};
+                CL_CHECK(clSetKernelArg(expand, 3, sizeof(offset), &offset));
+                CL_CHECK(clSetKernelArg(expand, 4, sizeof(width), &width));
+                CL_CHECK(clEnqueueNDRangeKernel(q, expand, 2, nullptr, grid, qlocal, 0, nullptr, &conversions[part]));
+                CL_CHECK(clSetKernelArg(kern, 11, sizeof(offset), &offset));
+                CL_CHECK(clSetKernelArg(kern, 12, sizeof(width), &width));
+                global[0] = ((width + tile_n - 1) / tile_n) * local[0];
+            }
+            CL_CHECK(clEnqueueNDRangeKernel(q, kern, 2, nullptr, global, local, 0, nullptr, &products[part]));
+        }
+        CL_CHECK(clWaitForEvents(1, &products.back()));
         auto t1 = std::chrono::high_resolution_clock::now();
         if (it >= warm) {
-            gemm_ns += ev_ns(e);
+            for (auto event : products) gemm_ns += ev_ns(event);
+            if (expand) for (auto event : conversions) expand_ns += ev_ns(event);
             pre_ns += ev_ns(eq);
             host_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++timed;
         }
-        clReleaseEvent(e);
+        for (auto event : products) clReleaseEvent(event);
+        if (expand) for (auto event : conversions) clReleaseEvent(event);
         if (eq) clReleaseEvent(eq);
     }
     if (timed) {
+#ifdef TERNOCL_ONEDNN
+        if (cfg.onednn) {
+            const auto times = dnnl::get_profiling_data(stream, dnnl::profiling_data_kind::time);
+            if (times.size() != (size_t)timed) throw std::runtime_error("unexpected oneDNN event count");
+            for (auto ns : times) gemm_ns += ns;
+        }
+#endif
         const double gms = gemm_ns / 1e6 / timed, pms = pre_ns / 1e6 / timed, hms = host_ms / timed;
-        const double tms = gms + pms;
+        const double expansion_ms = expand_ns / 1e6 / timed;
+        if (expand) std::cout << "Avg dev expand: " << expansion_ms << " ms\n";
+        const double tms = gms + pms + expansion_ms;
         // same byte model as the upcvt driver (A fp16 + B + C + scales)
-        const double bytes = (double)M * K * 2 + (double)K * N / 4.0 + (double)M * N * os
+        const double bytes = (double)M * K * 2 + (double)K * N / (cfg.prepack_i8 ? 1.0 : 4.0) + (double)M * N * os
                 + (double)(K / kGS) * (N + M) * 2 + (ep.needs_other() ? (double)M * N * 2 : 0.0)
                 + (ep.needs_bias() ? (double)N * os : 0.0);
         const double gib = 1024.0 * 1024.0 * 1024.0, flop = 2.0 * M * N * K;
@@ -409,6 +603,10 @@ static void run(RunConfig cfg) {
         std::vector<unsigned char> C0;
         {  // device scale_a of the last set vs host (last filled) one
             std::vector<dt16> SAh(size_sa);
+#ifdef TERNOCL_LEVEL_ZERO
+            if (replay) replay->read(sets - 1, 2, SAh.data(), size_sa * 2);
+            else
+#endif
             CL_CHECK(clEnqueueReadBuffer(q, dSA[sets - 1], CL_TRUE, 0, size_sa * 2, SAh.data(), 0, nullptr, nullptr));
             size_t diff = 0;
             for (int g = 0; g < K / kGS; ++g)
@@ -419,12 +617,26 @@ static void run(RunConfig cfg) {
             std::cout << "scale_a: " << diff << "/" << (size_t)(K / kGS) * M << " differ from host\n";
         }
         for (int s = 0; s < sets; ++s) {
+#ifdef TERNOCL_ONEDNN
+            if (cfg.onednn) {
+                auto &dst = bindings[s].at(DNNL_ARG_DST);
+                void *mapped = dst.map_data();
+                std::memcpy(Ch.data(), mapped, size_c * os);
+                dst.unmap_data(mapped);
+            } else
+#endif
+#ifdef TERNOCL_LEVEL_ZERO
+            if (replay) replay->read(s, 5, Ch.data(), size_c * os);
+            else
+#endif
             CL_CHECK(clEnqueueReadBuffer(q, dC[s], CL_TRUE, 0, size_c * os, Ch.data(), 0, nullptr, nullptr));
             const auto &g = gold[cfg.distinct_sets ? s : 0];
             const std::string label = "validation [set " + std::to_string(s) + "/" + std::to_string(sets) + "]";
             bool ok;
             if (!cfg.distinct_sets && s > 0 && std::memcmp(Ch.data(), C0.data(), size_c * os) == 0)
                 ok = true;
+            else if (cfg.plain_i8 || cfg.unscaled)
+                ok = std::memcmp(Ch.data(), g.data(), size_c * os) == 0;
             else if (ep.out_f32)
                 ok = compare_f32((const float *)Ch.data(), (const float *)g.data(), size_c, label);
             else
@@ -439,12 +651,16 @@ static void run(RunConfig cfg) {
     }
 
     for (int s = 0; s < sets; ++s) {
-        clReleaseMemObject(dA[s]); clReleaseMemObject(dAq[s]); clReleaseMemObject(dSA[s]);
-        clReleaseMemObject(dB[s]); clReleaseMemObject(dSB[s]); clReleaseMemObject(dC[s]);
+        clReleaseMemObject(dA[s]); clReleaseMemObject(dSA[s]); clReleaseMemObject(dSB[s]);
+        if (!cfg.onednn) {
+            clReleaseMemObject(dAq[s]); clReleaseMemObject(dB[s]); clReleaseMemObject(dC[s]);
+        }
         if (dO[s] != dummy) clReleaseMemObject(dO[s]);
         if (dBias[s] != dummy) clReleaseMemObject(dBias[s]);
     }
     clReleaseMemObject(dummy);
+    if (panel) clReleaseMemObject(panel);
+    if (expand) clReleaseKernel(expand);
     clReleaseKernel(kern); clReleaseKernel(kq); clReleaseProgram(prog);
     clReleaseCommandQueue(q); clReleaseContext(ctx);
 }
@@ -485,6 +701,16 @@ int main(int argc, char **argv) {
         else if (a == "--mt-n" && i + 1 < argc) cfg.mt_n = ival(i);
         else if (a == "--wg-m" && i + 1 < argc) cfg.wg_m = ival(i);
         else if (a == "--wg-n" && i + 1 < argc) cfg.wg_n = ival(i);
+        else if (a == "--panel-n" && i + 1 < argc) cfg.panel_n = ival(i);
+        else if (a == "--prepack-i8") cfg.prepack_i8 = true;
+        else if (a == "--plain-i8") cfg.plain_i8 = true;
+        else if (a == "--unscaled") cfg.unscaled = true;
+    #ifdef TERNOCL_LEVEL_ZERO
+        else if (a == "--level-zero") cfg.level_zero = true;
+    #endif
+    #ifdef TERNOCL_ONEDNN
+        else if (a == "--onednn") cfg.onednn = true;
+    #endif
         else if (a == "--cl" && i + 1 < argc) cfg.cl_path = argv[++i];
         else if (a == "--opts" && i + 1 < argc) cfg.extra_opts = argv[++i];
         else if (a == "--offgrid" && i + 1 < argc) g_offgrid = std::atof(argv[++i]);
@@ -495,7 +721,7 @@ int main(int argc, char **argv) {
                       << " [--m M] [--n N] [--k K] [--dtype fp16|bf16] [--qmode 0|1] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--offgrid F]\n"
                          "       [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L] [--u U]\n"
-                         "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W]\n"
+                         "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--panel-n columns | --prepack-i8 | --plain-i8] [--unscaled]\n"
                          "       [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
                          "       [--postop 0|1|2|3|4] [--out-f32]   epilogue: 0 none, 1 silu(acc)*other,\n"
                          "       2 acc+other, 3 acc+bias[n], 4 sigmoid(acc); --out-f32 = fp32 C/bias\n"
