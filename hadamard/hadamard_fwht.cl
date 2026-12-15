@@ -59,16 +59,27 @@ inline void wht8(float *v) {
     }
 }
 
+#ifdef FUSED_QUANT
+__attribute__((intel_reqd_sub_group_size(16)))
+#endif
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void hadamard_fwht(const __global ushort *x, const __global char *signs,
+#ifdef FUSED_QUANT
+    __global half *scales, __global char *quantized, int K, int use_signs) {
+#else
         __global ushort *y, int K, int use_signs) {
+#endif
     __local float slm[HB];
     const int lid = get_local_id(0);
     const size_t blk = get_group_id(0);
     const size_t bpr = K / HB;
     const size_t off = (blk / bpr) * K + (blk % bpr) * HB;
     const __global ushort *xb = x + off;
+#ifdef FUSED_QUANT
+    __local ushort yb[HB];
+#else
     __global ushort *yb = y + off;
+#endif
     const __global char *sb = signs + (blk % bpr) * HB;
 
     // pass p combines 8 elements at stride s = 8^p
@@ -111,5 +122,16 @@ __kernel void hadamard_fwht(const __global ushort *x, const __global char *signs
         yb[i + 3 * q] = STORE_DT((t1 - t3) * SCALE);
     }
 #endif
+#endif
+#ifdef FUSED_QUANT
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float8 values = convert_float8(as_half8(vload8(lid, yb)));
+    const float8 magnitudes = fabs(values);
+    const float4 pairs = fmax(magnitudes.lo, magnitudes.hi);
+    const float2 maxima = fmax(pairs.lo, pairs.hi);
+    const float peak = sub_group_reduce_max(fmax(maxima.lo, maxima.hi));
+    const half scale = convert_half(127.0f / fmax(peak, 1.1920928955078125e-07f));
+    if (get_sub_group_local_id() == 0) scales[((off + lid * 8) / 128) * 32] = scale;
+    vstore8(convert_char8_sat_rte(values * convert_float(scale)), lid, quantized + off);
 #endif
 }
