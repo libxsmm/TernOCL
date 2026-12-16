@@ -65,6 +65,8 @@ struct RunConfig {
     int m = 1, n = 4096, k = 4096, iters = 50;
     int qmode = 1;  // 0 upfront int8 A, 1 xetla scheme (scale pre-kernel, quantize in GEMM)
     bool validate = true, distinct_sets = false, fp8s = false;
+    bool fp8_a = false, fp16_to_fp8 = false;
+    bool m_first = false;
     int num_sets = 0;
     int panel_n = 0;
     bool prepack_i8 = false;
@@ -74,7 +76,7 @@ struct RunConfig {
     bool level_zero = false;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0, u = 0;  // GEMV kernel, 0 = default
-    int mt_m = 0, mt_n = 128, wg_m = 8, wg_n = 2;  // large-M kernel
+    int mt_m = 0, mt_n = 0, wg_m = 0, wg_n = 0;
     Epilogue epi;
     std::string cl_path, extra_opts;
     bool print_build_log = false;
@@ -105,13 +107,27 @@ static void compute_scale_a(const dt16 *A, dt16 *SA, int M, int K) {
 }
 
 // fp32 accumulator gold; the epilogue and output cast follow in epilogue_ref()
+static uint8_t pack_e4m3(float value) {
+    const float magnitude = std::min(std::fabs(value), 448.0f);
+    const int exponent = std::ilogb(std::max(magnitude, 0x1p-6f));
+    const int code = (exponent + 6) * 8 + int(std::nearbyint(std::ldexp(magnitude, 3 - exponent)));
+    return uint8_t(code | (std::signbit(value) ? 128 : 0));
+}
+
 static void compute_gold(const dt16 *A, const uint32_t *B, const dt16 *SA,
-        const dt16 *SB, float *C, int M, int K, int N, bool plain_i8) {
+    const dt16 *SB, float *C, int M, int K, int N, bool plain_i8, const uint8_t *fp8) {
     const int groups = K / kGS;
-    std::vector<int8_t> q((size_t)M * K);
+    std::vector<int32_t> q((size_t)M * K);
 #pragma omp parallel for
     for (int m = 0; m < M; ++m)
         for (int k = 0; k < K; ++k) {
+            if (fp8) {
+                const uint8_t code = fp8[(size_t)m * K + k];
+                const int exponent = (code >> 3) & 15;
+                const int units = exponent ? (8 + (code & 7)) << (exponent - 1) : code & 7;
+                q[(size_t)m * K + k] = code & 128 ? -units : units;
+                continue;
+            }
             long v = std::lrintf(tof(A[(size_t)m * K + k]) * tof(SA[(size_t)(k / kGS) * ldsa(M) + m]));
             q[(size_t)m * K + k] = (int8_t)std::min(127L, std::max(-128L, v));
         }
@@ -131,7 +147,7 @@ static void compute_gold(const dt16 *A, const uint32_t *B, const dt16 *SA,
                     raw += dot;
                     continue;
                 }
-                const float sa = tof(SA[(size_t)g * ldsa(M) + i]);
+                const float sa = fp8 ? 512.0f : tof(SA[(size_t)g * ldsa(M) + i]);
                 const float inv = sa == 0.0f ? 0.0f : 1.0f / sa;
                 acc += (float)dot * (tof(SB[(size_t)g * N + j]) * inv);
             }
@@ -189,9 +205,23 @@ static void run(RunConfig cfg) {
     if (K % kGS || N % 16) { std::cerr << "need K % 128 == 0 and N % 16 == 0\n"; std::exit(1); }
     if (cfg.qmode < 0 || cfg.qmode > 1) { std::cerr << "--qmode 0|1\n"; std::exit(1); }
     const bool mt = cfg.mt_m > 0 || M >= 64;
+    const bool fp8 = cfg.fp8_a || cfg.fp16_to_fp8;
+    if (fp8) {
+        if (!mt || (cfg.fp8_a && cfg.fp16_to_fp8) || dt_is_bf16() || cfg.panel_n || cfg.prepack_i8 || cfg.plain_i8 ||
+                cfg.onednn || cfg.level_zero || cfg.unscaled || (cfg.fp16_to_fp8 && cfg.fp8s))
+            throw std::invalid_argument("Choose one dense OpenCL FP8 mode with its matching scale type");
+        cfg.fp8s = cfg.fp8_a;
+        cfg.qmode = 0;
+        if (!cfg.mt_m) cfg.mt_m = 32;
+    }
+    if (!cfg.mt_n) cfg.mt_n = fp8 ? 32 : 128;
+    if (!cfg.wg_m) cfg.wg_m = 8;
+    if (!cfg.wg_n) cfg.wg_n = fp8 ? 1 : 2;
     if (mt && cfg.mt_m == 0) cfg.mt_m = 8;
     default_tiles(cfg);
     const int tile_n = cfg.mt_n * cfg.wg_n;
+    if (cfg.m_first && (!mt || cfg.panel_n || cfg.prepack_i8 || cfg.onednn || cfg.level_zero))
+        throw std::invalid_argument("--m-first requires a dense OpenCL GEMM");
     if (cfg.level_zero && (!mt || cfg.qmode || cfg.epi.postop || cfg.prepack_i8 || cfg.panel_n || cfg.plain_i8 || cfg.onednn))
         throw std::runtime_error("Level Zero replay requires dense QMODE 0 without post-op or prepacking");
     if (cfg.onednn) cfg.plain_i8 = true;
@@ -243,8 +273,9 @@ static void run(RunConfig cfg) {
             "xetla scheme (scale pre-kernel, quantize in GEMM)"};
     std::cout << "Device: " << name << "\n"
               << "Problem: M=" << M << " N=" << N << " K=" << K << " scale_gs=" << kGS
-              << " dtype=" << dt_name() << " epilogue=" << cfg.epi.name() << "\n"
-              << "A quant: qmode=" << cfg.qmode << " " << qname[cfg.qmode] << "\n";
+              << " dtype=" << (cfg.fp8_a ? "e4m3" : dt_name()) << " scales=" << (cfg.fp8s ? "e4m3" : dt_name())
+              << " epilogue=" << cfg.epi.name() << "\n"
+              << "A quant: " << (cfg.fp8_a ? "prepacked E4M3" : cfg.fp16_to_fp8 ? "FP16 to E4M3 on GPU" : qname[cfg.qmode]) << "\n";
     if (mt)
         std::cout << "Tile (mt): sg " << cfg.mt_m << "x" << cfg.mt_n << ", wg " << cfg.wg_m
                   << "x" << cfg.wg_n << " sub-groups, 256 GRF\n";
@@ -269,6 +300,8 @@ static void run(RunConfig cfg) {
     if (cfg.prepack_i8) opts += " -DINT2_PREPACK";
     if (cfg.plain_i8) opts += " -DINT2_PLAIN_I8";
     if (cfg.unscaled) opts += " -DINT2_UNSCALED";
+    if (fp8) opts += " -DINT2_FP8_DPAS -DINT2_VIA_SHFL -DINT2_PAIR_K -DINT2_LONG_K";
+    if (cfg.m_first) opts += " -DINT2_M_FIRST";
     err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS || cfg.print_build_log) {
         size_t len = 0;
@@ -304,8 +337,8 @@ static void run(RunConfig cfg) {
     const size_t size_sa = (size_t)(K / kGS) * ldsa(M);
     const Epilogue &ep = cfg.epi;
     const size_t os = ep.out_size();
-        const double wbytes_set = size_b * (cfg.prepack_i8 ? 16.0 : 4.0) + sb_dev;
-        const double bytes_set = size_a * 3.0 + wbytes_set + size_c * (double)os + size_sa * 2.0
+    const double wbytes_set = size_b * (cfg.prepack_i8 ? 16.0 : 4.0) + sb_dev;
+    const double bytes_set = size_a * (cfg.fp8_a ? 1.0 : 3.0) + wbytes_set + size_c * (double)os + (fp8 ? 0 : size_sa * 2.0)
             + (ep.needs_other() ? size_c * 2.0 : 0.0) + (ep.needs_bias() ? N * (double)os : 0.0);
     int sets = cfg.num_sets > 0 ? cfg.num_sets
                                 : std::max(1, (int)std::ceil(cfg.weights_gib * (1 << 30) / wbytes_set));
@@ -315,6 +348,7 @@ static void run(RunConfig cfg) {
               << bytes_set * sets / (1 << 30) << " GiB\n";
 
     std::vector<dt16> A(size_a), SA(size_sa), SB(size_sb), Oth;
+    std::vector<uint8_t> packed_a(fp8 ? size_a : 0);
     std::vector<unsigned char> Bias, Ch(size_c * os);
     std::vector<uint32_t> B(size_b);
     static std::mt19937 egen(std::random_device{}());
@@ -336,6 +370,12 @@ static void run(RunConfig cfg) {
                     S8[((g / 2) * N + n) * 2 + g % 2] = b;
                     SB[g * N + n] = fromf(std::ldexp(1.0f + (b & 7) / 8.0f, ((b >> 3) & 15) - 7));
                 }
+        if (fp8) {
+    #pragma omp parallel for
+            for (size_t pos = 0; pos < size_a; ++pos) packed_a[pos] = pack_e4m3(tof(A[pos]));
+            fill_epilogue_inputs(ep, Oth, Bias, M, N, egen);
+            return;
+        }
         // fake-quantize A (RTE, as xetla), then recompute SA from the result
         compute_scale_a(A.data(), SA.data(), M, K);
 #pragma omp parallel for
@@ -357,7 +397,8 @@ static void run(RunConfig cfg) {
     std::vector<float> acc_gold;
     auto make_gold = [&](std::vector<unsigned char> &g) {
         acc_gold.resize(size_c);
-        compute_gold(A.data(), B.data(), SA.data(), SB.data(), acc_gold.data(), M, K, N, cfg.plain_i8 || cfg.unscaled);
+        compute_gold(A.data(), B.data(), SA.data(), SB.data(), acc_gold.data(), M, K, N, cfg.plain_i8 || cfg.unscaled,
+            fp8 ? packed_a.data() : nullptr);
         g.resize(size_c * os);
         epilogue_ref(ep, acc_gold.data(), Oth.data(), Bias.data(), g.data(), M, N);
         if (cfg.onednn) {
@@ -387,8 +428,11 @@ static void run(RunConfig cfg) {
             dBias[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, Bias.size(), Bias.data(), &err);
             CL_CHECK(err);
         }
-        dA[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_a * 2, A.data(), &err);
-        CL_CHECK(err);
+        dA[s] = dummy;
+        if (!cfg.fp8_a) {
+            dA[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_a * 2, A.data(), &err);
+            CL_CHECK(err);
+        }
         dB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_b * 4, B.data(), &err);
         CL_CHECK(err);
         dSB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sb_dev,
@@ -396,15 +440,24 @@ static void run(RunConfig cfg) {
         CL_CHECK(err);
         // SA / Aq are produced on the device (garbage-filled so a missing
         // write cannot pass validation)
-        dSA[s] = clCreateBuffer(ctx, CL_MEM_READ_WRITE, size_sa * 2, nullptr, &err);
-        CL_CHECK(err);
+        dSA[s] = dummy;
+        if (!fp8) {
+            dSA[s] = clCreateBuffer(ctx, CL_MEM_READ_WRITE, size_sa * 2, nullptr, &err);
+            CL_CHECK(err);
+        }
         dAq[s] = clCreateBuffer(ctx, CL_MEM_READ_WRITE, cfg.qmode == 0 ? size_a : 64, nullptr, &err);
         CL_CHECK(err);
         dC[s] = clCreateBuffer(ctx, CL_MEM_READ_WRITE, size_c * os, nullptr, &err);
         CL_CHECK(err);
         const cl_uchar junk = 0x5a, zero = 0;
-        CL_CHECK(clEnqueueFillBuffer(q, dSA[s], &junk, 1, 0, size_sa * 2, 0, nullptr, nullptr));
-        CL_CHECK(clEnqueueFillBuffer(q, dAq[s], &junk, 1, 0, cfg.qmode == 0 ? size_a : 64, 0, nullptr, nullptr));
+        if (!fp8) {
+            CL_CHECK(clEnqueueFillBuffer(q, dSA[s], &junk, 1, 0, size_sa * 2, 0, nullptr, nullptr));
+        }
+        if (cfg.fp8_a) {
+            CL_CHECK(clEnqueueWriteBuffer(q, dAq[s], CL_TRUE, 0, size_a, packed_a.data(), 0, nullptr, nullptr));
+        } else {
+            CL_CHECK(clEnqueueFillBuffer(q, dAq[s], &junk, 1, 0, cfg.qmode == 0 ? size_a : 64, 0, nullptr, nullptr));
+        }
         CL_CHECK(clEnqueueFillBuffer(q, dC[s], &zero, 1, 0, size_c * os, 0, nullptr, nullptr));
     }
     CL_CHECK(clFinish(q));
@@ -417,7 +470,7 @@ static void run(RunConfig cfg) {
         local[0] = 16 * cfg.wg_n * cfg.wg_m;
         global[0] = ((N + tn - 1) / tn) * local[0];
         global[1] = (M + tm - 1) / tm;
-        if (cfg.plain_i8) {
+        if (cfg.plain_i8 || cfg.m_first) {
             global[0] = ((M + tm - 1) / tm) * local[0];
             global[1] = (N + tn - 1) / tn;
         }
@@ -529,9 +582,9 @@ static void run(RunConfig cfg) {
             continue;
         }
 #endif
-        cl_event eq;
+        cl_event eq = nullptr;
         auto t0 = std::chrono::high_resolution_clock::now();
-        {
+        if (!cfg.fp8_a) {
             CL_CHECK(clSetKernelArg(kq, 0, sizeof(cl_mem), &dA[s]));
             CL_CHECK(clSetKernelArg(kq, 1, sizeof(cl_mem), &dSA[s]));
             CL_CHECK(clSetKernelArg(kq, 2, sizeof(cl_mem), &dAq[s]));
@@ -563,7 +616,7 @@ static void run(RunConfig cfg) {
         if (it >= warm) {
             for (auto event : products) gemm_ns += ev_ns(event);
             if (expand) for (auto event : conversions) expand_ns += ev_ns(event);
-            pre_ns += ev_ns(eq);
+            if (eq) pre_ns += ev_ns(eq);
             host_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++timed;
         }
@@ -584,8 +637,8 @@ static void run(RunConfig cfg) {
         if (expand) std::cout << "Avg dev expand: " << expansion_ms << " ms\n";
         const double tms = gms + pms + expansion_ms;
         // same byte model as the upcvt driver (A fp16 + B + C + scales)
-        const double bytes = (double)M * K * 2 + (double)K * N / (cfg.prepack_i8 ? 1.0 : 4.0) + (double)M * N * os
-                + (double)(K / kGS) * (N + M) * 2 + (ep.needs_other() ? (double)M * N * 2 : 0.0)
+        const double bytes = (double)M * K * (fp8 ? 1 : 2) + (double)K * N / (cfg.prepack_i8 ? 1.0 : 4.0) + (double)M * N * os
+            + sb_dev + (fp8 ? 0.0 : (double)(K / kGS) * M * 2) + (ep.needs_other() ? (double)M * N * 2 : 0.0)
                 + (ep.needs_bias() ? (double)N * os : 0.0);
         const double gib = 1024.0 * 1024.0 * 1024.0, flop = 2.0 * M * N * K;
         std::cout << std::fixed << std::setprecision(5)
@@ -601,7 +654,11 @@ static void run(RunConfig cfg) {
     if (cfg.validate) {
         int passed = 0;
         std::vector<unsigned char> C0;
-        {  // device scale_a of the last set vs host (last filled) one
+        if (cfg.fp16_to_fp8) {
+            std::vector<uint8_t> actual(size_a);
+            CL_CHECK(clEnqueueReadBuffer(q, dAq.back(), CL_TRUE, 0, size_a, actual.data(), 0, nullptr, nullptr));
+            if (actual != packed_a) throw std::runtime_error("GPU E4M3 conversion differs from CPU");
+        } else if (!fp8) {
             std::vector<dt16> SAh(size_sa);
 #ifdef TERNOCL_LEVEL_ZERO
             if (replay) replay->read(sets - 1, 2, SAh.data(), size_sa * 2);
@@ -648,10 +705,13 @@ static void run(RunConfig cfg) {
             if (!cfg.distinct_sets && s == 0 && !ok) break;
         }
         std::cout << "Validation summary: " << passed << "/" << sets << " sets PASSED\n";
+        if (passed != sets) std::exit(1);
     }
 
     for (int s = 0; s < sets; ++s) {
-        clReleaseMemObject(dA[s]); clReleaseMemObject(dSA[s]); clReleaseMemObject(dSB[s]);
+        if (dA[s] != dummy) clReleaseMemObject(dA[s]);
+        if (dSA[s] != dummy) clReleaseMemObject(dSA[s]);
+        clReleaseMemObject(dSB[s]);
         if (!cfg.onednn) {
             clReleaseMemObject(dAq[s]); clReleaseMemObject(dB[s]); clReleaseMemObject(dC[s]);
         }
@@ -681,6 +741,9 @@ int main(int argc, char **argv) {
             dt_is_bf16() = d == "bf16";
         }
         else if (a == "--qmode" && i + 1 < argc) cfg.qmode = ival(i);
+        else if (a == "--fp8-a") cfg.fp8_a = true;
+        else if (a == "--fp16-to-fp8") cfg.fp16_to_fp8 = true;
+        else if (a == "--m-first") cfg.m_first = true;
         else if (a == "--postop" && i + 1 < argc) {
             cfg.epi.postop = ival(i);
             if (cfg.epi.postop < 0 || cfg.epi.postop > 4) { std::cerr << "--postop 0..4\n"; return 1; }
@@ -720,6 +783,7 @@ int main(int argc, char **argv) {
             std::cout << "Usage: " << argv[0]
                       << " [--m M] [--n N] [--k K] [--dtype fp16|bf16] [--qmode 0|1] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--offgrid F]\n"
+                         "       [--fp8-a | --fp16-to-fp8] [--m-first] [--fp8s]\n"
                          "       [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L] [--u U]\n"
                          "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--panel-n columns | --prepack-i8 | --plain-i8] [--unscaled]\n"
                          "       [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"

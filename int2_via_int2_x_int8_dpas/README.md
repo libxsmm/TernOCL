@@ -21,6 +21,38 @@ never unpacked: the DPAS consumes the 2-bit codes natively (s8 x s2,
 DT is fp16, or bf16 with `--dtype bf16` (`-DBF16`). N must be a multiple of
 16, K a multiple of 128; any M works.
 
+## Dense FP8 DPAS alternatives
+
+`--fp8-a` consumes prepacked E4M3 activations and E4M3 weight scales. The
+driver packs the inputs before timing. `--fp16-to-fp8` consumes FP16
+activations and FP16 weight scales. A separate GPU kernel rounds activations
+to E4M3 once per iteration; the weight scales stay FP16. Neither mode
+uses an activation scale or preserves full FP16 activation precision.
+
+Both paths expand signed two-bit codes (0, 1, -2, -1) to E4M3 register
+operands with `shfl.idx4`. Four native FP8 DPAS operations produce each
+128-element FP32 partial, then the per-column group scale is applied.
+Requires OpenCL hardware with HF8 DPAS and packed register shuffles.
+These modes are for tiled GEMM only, not GEMV or prepacked INT8 panels.
+
+```bash
+make
+bash compare_fp8_27b.sh
+bash compare_fp8_27b.sh gate_up down
+M=2048 bash compare_fp8_27b.sh
+M=4096 bash compare_fp8_27b.sh
+```
+
+The script selects subgroup and workgroup tiles, weight and activation
+prefetch, scale lookahead and traversal per projection and row count
+(M=1024 by default, or 2048 and 4096). The
+`int8` control uses the existing signed INT8 DPAS LUT kernel with upfront
+activation quantization. `fp8` and `fp16` label the two input modes above.
+`gemm_ms` excludes preprocessing; `total_ms` includes GPU activation packing
+or quantization. Rates use `2*M*N*K`. The CPU reference checks the rounded
+inputs, not equality between precisions. For repeat timing after validation,
+use `VALIDATE=0 MODES="fp16 fp8 int8" bash compare_fp8_27b.sh`.
+
 ## A quantization (`--qmode`)
 
 | qmode | scheme | kernel code |

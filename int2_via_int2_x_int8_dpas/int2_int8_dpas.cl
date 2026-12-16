@@ -118,6 +118,20 @@ __kernel void quant_a(const __global dt *A, __global dt *SA,
     const int g = get_global_id(0) / 16;
     const int m = get_global_id(1);
     if (g >= K / GS || m >= M) return;
+#ifdef INT2_FP8_DPAS
+    const size_t base = (size_t)m * K + g * GS;
+    const ushort8 input = intel_sub_group_block_read_us8(A + base);
+    uint2 packed;
+    __asm__("{\n"
+            ".decl Src v_type=G type=hf num_elts=128 align=GRF alias=<%1,0>\n"
+            ".decl Dst v_type=G type=b num_elts=128 align=GRF alias=<%0,0>\n"
+            "fcvt (M1_NM, 32) Dst(0,0)<1> Src(0,0)<1;1,0>\n"
+            "fcvt (M1_NM, 32) Dst(0,32)<1> Src(1,0)<1;1,0>\n"
+            "fcvt (M1_NM, 32) Dst(1,0)<1> Src(2,0)<1;1,0>\n"
+            "fcvt (M1_NM, 32) Dst(1,32)<1> Src(3,0)<1;1,0>\n}\n"
+            : "=rw"(packed) : "rw"(input));
+    intel_sub_group_block_write2((__global uint *)(Aq + base), packed);
+#else
     const size_t off = (size_t)m * K + g * GS + 8 * lane;
     const float8 a = TOF8(vload8(0, A + off));
     const float8 f = fabs(a);
@@ -128,6 +142,7 @@ __kernel void quant_a(const __global dt *A, __global dt *SA,
     if (lane == 0) SA[(size_t)g * LDSA(M) + m] = sh;
 #ifdef WRITE_Q
     vstore8(convert_char8_sat_rte(a * TOF(sh)), 0, Aq + off);
+#endif
 #endif
 }
 #endif
@@ -209,11 +224,27 @@ inline void load_a(const __global dt *A, const __global char *Aq,
 #error "Select only one S2 expansion path"
 #endif
 #ifdef INT2_VIA_SHFL
+#ifdef INT2_FP8_SCALE_CVT
+inline float fp8_scale(ushort data, int step) {
+    uint result;
+    __asm__("{\n"
+            ".decl Src v_type=G type=b num_elts=32 align=GRF alias=<%1,0>\n"
+            ".decl Dst v_type=G type=hf num_elts=32 align=GRF alias=<%0,0>\n"
+            "fcvt (M1_NM, 32) Dst(0,0)<1> Src(0,0)<1;1,0>\n}\n"
+            : "=rw"(result) : "rw"(data));
+    return convert_float(as_half((ushort)(result >> (16 * (step & 1)))));
+}
+#endif
 inline uint s2_table() {
     // Each nibble indexes two signed bytes; both halves of a LUT lane must match.
     const uint index = get_sub_group_local_id();
+#ifdef INT2_FP8_DPAS
+    const uint low = (0xb8c03800u >> (8 * (index & 3u))) & 255u;
+    const uint high = (0xb8c03800u >> (8 * (index >> 2))) & 255u;
+#else
     const uint low = (index & 1u) | ((index & 2u) * 127u);
     const uint high = ((index >> 2) & 1u) | (((index >> 2) & 2u) * 127u);
+#endif
     const uint entry = low | (high << 8);
     return entry * 0x10001u;
 }
@@ -424,7 +455,11 @@ inline void stream_s2_tile(
     const float scales[NB], float8 accum[MB][NB]) {
 #pragma unroll
     for (int column = 0; column < NB; ++column) {
+#ifdef INT2_FP8_DPAS
+    float8 dot[MB];
+#else
     int8 dot[MB];
+#endif
 #pragma unroll
     for (int row = 0; row < MB; ++row)
 #ifdef INT2_UNSCALED
@@ -447,10 +482,28 @@ inline void stream_s2_tile(
 #endif
 #pragma unroll
     for (int row = 0; row < MB; ++row) {
+    #ifdef INT2_FP8_DPAS
+        float8 partial;
+        __asm__("{\n"
+            ".decl Lo v_type=G type=ud num_elts=256 align=GRF alias=<%1,0>\n"
+            ".decl Hi v_type=G type=ud num_elts=256 align=GRF alias=<%2,0>\n"
+            ".decl Row0 v_type=G type=ud num_elts=64 align=GRF alias=<%3,0>\n"
+            ".decl Row1 v_type=G type=ud num_elts=64 align=GRF alias=<%4,0>\n"
+            ".decl Row2 v_type=G type=ud num_elts=64 align=GRF alias=<%5,0>\n"
+            ".decl Row3 v_type=G type=ud num_elts=64 align=GRF alias=<%6,0>\n"
+            "dpas.hf8.hf8.8.8 (M1_NM, 16) %0.0 %%null.0 Lo.0 Row0(0,0)\n"
+            "dpas.hf8.hf8.8.8 (M1_NM, 16) %0.0 %0.0 Lo.512 Row1(0,0)\n"
+            "dpas.hf8.hf8.8.8 (M1_NM, 16) %0.0 %0.0 Hi.0 Row2(0,0)\n"
+            "dpas.hf8.hf8.8.8 (M1_NM, 16) %0.0 %0.0 Hi.512 Row3(0,0)\n}\n"
+            : "=rw"(partial) : "rw"(first), "rw"(second), "rw"(activation[row][0]), "rw"(activation[row][1]),
+              "rw"(activation[row][2]), "rw"(activation[row][3]));
+        dot[row] = partial;
+    #else
         dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][0], first.lo, dot[row]);
         dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][1], first.hi, dot[row]);
         dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][2], second.lo, dot[row]);
         dot[row] = intel_sub_group_i8_i8_matrix_mad_k32(activation[row][3], second.hi, dot[row]);
+    #endif
     }
 #elif defined(INT2_PAIR_K)
 #pragma unroll
@@ -552,7 +605,7 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
 #endif
         ) {
     const int sg = get_sub_group_id();
-#ifdef INT2_PLAIN_I8
+#if defined(INT2_PLAIN_I8) || defined(INT2_M_FIRST)
     const int m0 = (get_group_id(0) * WG_M + sg / WG_N) * MT_M;
     const int panel_n = (get_group_id(1) * WG_N + sg % WG_N) * MT_N;
 #else
@@ -638,8 +691,13 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
 #ifdef FP8S
 #define SB_ROWS ((K / GS + 1) / 2)
 #define SB_Y(s) ((s) / 2)
+#ifdef INT2_FP8_SCALE_CVT
+#define SB_CVT(t, s) fp8_scale(t, s)
+#define INV_FOLD 1.0f
+#else
 #define SB_CVT(t, s) e4m3_to_float_div256(((uint)(t) >> (8 * ((s) & 1))) & 0xffu)
 #define INV_FOLD 256.0f
+#endif
 #else
 #define SB_ROWS (K / GS)
 #define SB_Y(s) (s)
@@ -665,20 +723,24 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
 #endif
     ushort next_sb[NB];
     LOAD_SB(next_sb, 0)
+#ifndef INT2_FP8_DPAS
     float next_sa[(MB + 1) / 2];
 #pragma unroll
     for (int block = 0; block < (MB + 1) / 2; ++block)
         next_sa[block] = load_sa(SA, M, K, m0 + 16 * block, 0);
+    #endif
 #endif
     for (int s = 0; s < K / GS; ++s) {
         float sb[NB];
 #ifdef INT2_PIPE_SCALE
+#ifndef INT2_FP8_DPAS
         float inverses[(MB + 1) / 2];
 #pragma unroll
         for (int block = 0; block < (MB + 1) / 2; ++block) {
             inverses[block] = native_recip(next_sa[block]) * INV_FOLD;
             next_sa[block] = load_sa(SA, M, K, m0 + 16 * block, s + 1);
         }
+#endif
         for (int column = 0; column < NB; ++column) sb[column] = SB_CVT(next_sb[column], s);
         LOAD_SB(next_sb, (s + 1))
 #endif
@@ -754,7 +816,9 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
                 intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)Aq, K, M, K,
                         (int2)(s * GS / 2 + 32 * h, mr), t[h]);
             for (int c = 0; c < 4; ++c) aq[c] = as_short8(vload8(0, &t[c / 2][8 * (c % 2)]));
-#if defined(INT2_PAIR_K) || defined(INT2_PREPACK)
+#ifdef INT2_FP8_DPAS
+            for (int r = 0; r < 8; ++r) inv[r] = INV_FOLD;
+#elif defined(INT2_PAIR_K) || defined(INT2_PREPACK)
 #ifdef INT2_PIPE_SCALE
             inverse_pair = inverses[i / 2];
 #else
