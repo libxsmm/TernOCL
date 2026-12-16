@@ -77,7 +77,7 @@ uint3 __builtin_IB_lsc_load_global_uint3(const __global uint3 *base, int imm_ele
 #if BC_COPIES < 1 || BC_COPIES > 16 || (BC_COPIES & (BC_COPIES - 1))
 #error BC_COPIES must be a power of two from 1 to 16
 #endif
-inline void build_lut(__local uint *lut) {
+inline void build_lut(__local uint *lut, uint entry_mask) {
     for (int idx = get_local_id(0); idx < 256; idx += get_local_size(0)) {
         const uint m = (uint)idx >> 4, s = (uint)idx & 15u;
         uint v = 0, r = 0;
@@ -91,7 +91,7 @@ inline void build_lut(__local uint *lut) {
     #else
         const uint key = idx;
     #endif
-        for (int copy = 0; copy < BC_COPIES; ++copy) lut[key * BC_COPIES + copy] = v;
+        for (int copy = 0; copy < BC_COPIES; ++copy) lut[key * BC_COPIES + copy] = v & entry_mask;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 }
@@ -151,6 +151,34 @@ inline void unpack_block(__local const uint *lut, uint bmp, uint w, ushort sw, i
     *b0 = cvt4((uint4)(e[0], e[1], e[2], e[3]), sw);
     *b1 = cvt4((uint4)(e[4], e[5], e[6], e[7]), sw);
 }
+
+#ifdef BC_FP8_A
+#if defined(BC_HALF_TABLE) || defined(BITCOS_SHFL) || defined(FIXED_BYTES) || defined(BC_DUAL_ACC) || defined(BC_SHIFT_KEY) || BC_COPIES != 1 || SGM != 1
+#error BC_FP8_A requires single-row BITCOS with the standard byte-mask LUT
+#endif
+inline uint2 paired_counts(uint2 bits) {
+    uint2 counts;
+    __asm__("cbit (M1_NM, 32) %0(0,0)<1> %1(0,0)<1;1,0>\n"
+            : "=rw"(counts) : "rw"(bits));
+    return counts;
+}
+
+inline uint2 paired_rotate(uint2 bits, uint2 ranks) {
+    uint2 result;
+    __asm__("ror (M1_NM, 32) %0(0,0)<1> %1(0,0)<1;1,0> %2(0,0)<1;1,0>\n"
+            : "=rw"(result) : "rw"(bits), "rw"(ranks));
+    return result;
+}
+
+inline float fp8_dot32(ushort activation, uint8 weights, float accum) {
+    __asm__("{\n"
+            ".decl PackedB v_type=G type=ud num_elts=128 align=GRF alias=<%1,0>\n"
+            ".decl PackedA v_type=G type=ud num_elts=8 align=GRF alias=<%2,0>\n"
+            "dpas.hf8.hf8.8.1 (M1_NM, 16) %0.0 %0.0 PackedB.0 PackedA(0,0)\n}\n"
+            : "+rw"(accum) : "rw"(weights), "rw"(activation));
+    return accum;
+}
+#endif
 
 inline ushort scale_operand(uchar s) { return (ushort)(((uint)s | 0x80u) * 0x0101u); }
 
@@ -262,7 +290,11 @@ __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *
     const uint table = register_mask_lut();
 #else
     __local uint lut[256 * BC_COPIES];
-    build_lut(lut);
+#ifdef BC_FP8_A
+    build_lut(lut, 0xb8b8b8b8u);
+#else
+    build_lut(lut, 0xffffffffu);
+#endif
 #endif
 
     const int lane = get_sub_group_local_id();
@@ -386,6 +418,14 @@ __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *
             uint bm[2];
             intel_sub_group_2d_block_read_32b_2r16x1c((__global void *)B, N * 4, K / 32, N * 4,
                     (int2)(n0, k / 32), bm);
+            #ifdef BC_FP8_A
+                    const uint sw = e4m3_byte(S, N, n0, k / GS);
+                    const ushort2 packed_a = intel_sub_group_block_read_us2(A + k / 2);
+                    const uint2 bitmap = (uint2)(bm[0], bm[1]);
+                    const uint2 counts = paired_counts(bitmap);
+                    const uint r0 = rank, r1 = r0 + counts.x;
+                    rank = r1 + counts.y;
+            #else
             const ushort sw = scale_operand(e4m3_byte(S, N, n0, k / GS));
             ushort4 ar[SGM];
             for (int r = 0; r < SGM; ++r)
@@ -394,8 +434,28 @@ __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *
                         : (ushort4)0;
             const uint r0 = rank, r1 = r0 + popcount(bm[0]);
             rank = r1 + popcount(bm[1]);
+#endif
             const uint w0 = r0 >> 5;
             const uint3 q = GATHER_SIGNS(off, w0);
+#ifdef BC_FP8_A
+            uint8 lower_masks, upper_masks;
+            const uint2 windows = rotate((uint2)(sign_window(q, w0, r0), sign_window(q, w0, r1)), (uint2)2u);
+#pragma unroll
+            for (int digit = 0; digit < 8; ++digit) {
+                uint2 aligned = windows;
+                if (digit) {
+                    const uint2 ranks = paired_counts(bitmap & ((1u << (4 * digit)) - 1u));
+                    aligned = paired_rotate(windows, ranks);
+                }
+                const uint2 presence = rotate(bitmap, (uint2)(6u - 4u * digit));
+                const uint2 address = (presence & 0x3c0u) | (aligned & 0x3cu);
+                lower_masks[digit] = *(__local const uint *)((__local const uchar *)lut + address.x);
+                upper_masks[digit] = *(__local const uint *)((__local const uchar *)lut + address.y);
+            }
+            float partial = fp8_dot32(packed_a.x, lower_masks, 0.0f);
+            partial = fp8_dot32(packed_a.y, upper_masks, partial);
+            acc = fma(partial, e4m3_to_float(sw), acc);
+#else
 #ifdef BC_HALF_TABLE
             acc_t sum = 0.0f;
 #endif
@@ -437,6 +497,7 @@ __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *
             }
 #ifdef BC_HALF_TABLE
             acc += sum * (e4m3_to_float_div256(sw & 127u) * 256.0f);
+#endif
 #endif
         }
     }
@@ -507,7 +568,7 @@ __kernel void bitcos_fp8s_upcvt_gemm_mt(const __global dt *A, const __global uin
         const __global uchar *S, const __global uint *SR, __global ct *C, EPI_ARGS,
         int M, int N, int K) {
     __local uint lut[256 * BC_COPIES];
-    build_lut(lut);
+    build_lut(lut, 0xffffffffu);
 
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();

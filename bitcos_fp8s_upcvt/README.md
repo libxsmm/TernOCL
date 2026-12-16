@@ -16,6 +16,18 @@ The decode is 1.38-1.41x faster than the fp16 LUT + `hmul` path in isolation. Th
 fused prefill GEMM (+3-5% over fp16 BITCOS). The GEMV is DRAM-bound, so there FP8 only saves scale
 bytes.
 
+For single-row BITCOS GEMV, `--fp8-a` uses prepacked E4M3 activations with
+the original or `--sign-il` weight layout. The driver packs activations
+before timing and checks against the rounded inputs. The kernel decodes
+two bitmap words together, accumulates two native HF8 DPAS operations in
+FP32 and applies the E4M3 scale once per group. This requires native HF8
+DPAS and the default byte-mask lookup table. Omit `--fp8-a` for FP16 input.
+
+```bash
+./build/bitcos_fp8s_upcvt_ocl --m 1 --k 5120 --n 34816 --fp8-a --sign-il \
+  --nsg 1 --ls 5 --sets 2 --distinct-sets --iters 3 --warm-ms 0
+```
+
 Kernels: `bitcos_fp8s_upcvt_gemv` (GEMV / small M; `--sgm --wgn --ls`, `--sign-il`) and
 `bitcos_fp8s_upcvt_gemm_mt` (fused GEMM; `--mt-m --mt-n --wg-m --wg-n`). For prefill the fastest
 BITCOS path is [../bitcos_panel_f16](../bitcos_panel_f16) (`--fp8s`), 1.5-1.7x faster than this fused

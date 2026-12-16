@@ -48,6 +48,7 @@ struct RunConfig {
     bool validate = true, distinct_sets = false, sign_il = false;
     int fixed_bytes = 0;
     bool trits128 = false, trit_tile = false;
+    bool fp8_a = false;
     int num_sets = 0;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0;  // 0 = default
@@ -213,6 +214,11 @@ static Bitcos pack_fixed(const Bitcos &source, int bytes) {
 static void run(RunConfig cfg) {
     const int M = cfg.m, N = cfg.n, K = cfg.k;
     default_tiles(cfg);
+    const bool packed_activation = cfg.fp8_a || cfg.trits128;
+    if (cfg.fp8_a && (M != 1 || cfg.sgm != 1 || cfg.mt_m || cfg.fixed_bytes || cfg.trits128 || cfg.ls < 1)) {
+        std::cerr << "--fp8-a requires single-row BITCOS GEMV without fixed-width layouts\n";
+        std::exit(1);
+    }
     if (cfg.trits128 && (M != 1 || cfg.sgm != 1 || cfg.mt_m || cfg.fixed_bytes || cfg.sign_il || cfg.ls < 1 ||
                          K < 128 || K % 128 || (K / 128) % cfg.ls)) {
         std::cerr << "--trits128 requires single-row GEMV, whole groups per slice and no other layout flags\n";
@@ -246,7 +252,8 @@ static void run(RunConfig cfg) {
 
     std::cout << "Device: " << name << "\n"
               << "Problem: M=" << M << " N=" << N << " K=" << K << " scale_gs=" << kGS
-              << " z=" << cfg.z << (cfg.trits128 ? " dtype=e4m3 scales=fp16" : " dtype=fp16 scales=e4m3")
+              << " z=" << cfg.z << " dtype=" << (packed_activation ? "e4m3" : "fp16")
+              << " scales=" << (cfg.trits128 ? "fp16" : "e4m3")
               << " epilogue=" << cfg.epi.name() << "\n";
     if (cfg.mt_m)
         std::cout << "Tile (mt): sg " << cfg.mt_m << "x" << cfg.mt_n << ", wg " << cfg.wg_m << "x" << cfg.wg_n
@@ -266,6 +273,7 @@ static void run(RunConfig cfg) {
             + cfg.epi.opts() + " -I " + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1)
             + ". " + cfg.extra_opts;
     if (cfg.trits128) opts += " -DTRITS128";
+    if (cfg.fp8_a) opts += " -DBC_FP8_A";
     if (cfg.trit_tile) opts += " -DTRIT_TILE";
     if (cfg.fixed_bytes) opts += " -DFIXED_BYTES=" + std::to_string(cfg.fixed_bytes);
     if (cfg.fixed_bytes == 16) opts += " -DBITCOS_SHFL";
@@ -286,8 +294,8 @@ static void run(RunConfig cfg) {
     const size_t size_a = (size_t)M * K, size_c = (size_t)M * N, size_s = (size_t)((K / kGS + 1) / 2) * N * 2;
     static std::mt19937 egen(std::random_device{}());
     std::vector<dt16> A(size_a), Oth;
-    std::vector<uint8_t> fp8_a(cfg.trits128 ? size_a : 0);
-    const size_t activation_bytes = size_a * (cfg.trits128 ? 1 : 2);
+    std::vector<uint8_t> fp8_a(packed_activation ? size_a : 0);
+    const size_t activation_bytes = size_a * (packed_activation ? 1 : 2);
     std::vector<uint8_t> S(cfg.trits128 ? 1 : size_s);
     std::vector<dt16> scales16(cfg.trits128 ? size_t(K / kGS) * N : 0);
     std::vector<unsigned char> Bias, Ch(size_c * os);
@@ -299,7 +307,7 @@ static void run(RunConfig cfg) {
 #pragma omp parallel for
         for (size_t i = 0; i < size_a; ++i) {
             const float value = rnd_f(-5.0f, 5.0f);
-            if (cfg.trits128) {
+            if (packed_activation) {
                 const int exponent = std::max(-6, std::ilogb(std::max(std::fabs(value), 0x1p-6f)));
                 const int magnitude = (exponent + 6) * 8 + int(std::nearbyint(std::ldexp(std::fabs(value), 3 - exponent)));
                 fp8_a[i] = uint8_t(magnitude | (value < 0 ? 128 : 0));
@@ -352,7 +360,7 @@ static void run(RunConfig cfg) {
             if (cfg.validate) make_gold(gold[s]);
         }
         bbytes[s] = BD.bytes();
-        void *activation = cfg.trits128 ? static_cast<void *>(fp8_a.data()) : static_cast<void *>(A.data());
+        void *activation = packed_activation ? static_cast<void *>(fp8_a.data()) : static_cast<void *>(A.data());
         dA[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, activation_bytes, activation, &err);
         CL_CHECK(err);
         dB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, BD.bytes(), (void *)BD.buf.data(), &err);
@@ -509,6 +517,7 @@ int main(int argc, char **argv) {
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sign-il") cfg.sign_il = true;
+        else if (a == "--fp8-a") cfg.fp8_a = true;
         else if (a == "--trits128") cfg.trits128 = true;
         else if (a == "--trit-tile") cfg.trit_tile = cfg.trits128 = true;
         else if (a == "--fixed-bytes" && i + 1 < argc) cfg.fixed_bytes = ival(i);
@@ -536,7 +545,7 @@ int main(int argc, char **argv) {
                       << " [--m M] [--n N] [--k K] [--z Z] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L]\n"
                          "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--sign-il | --fixed-bytes 13|14|16]\n"
-                         "       [--trits128 [--trit-tile]]\n"
+                         "       [--fp8-a | --trits128 [--trit-tile]]\n"
                          "       [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
                          "       [--postop 0|1|2|3|4] [--out-f32] [--trace file] [--pace-ms MS] [--nowait]\n";
             return a == "-h" || a == "--help" ? 0 : 1;
