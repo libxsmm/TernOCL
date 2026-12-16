@@ -231,7 +231,19 @@ __attribute__((reqd_work_group_size(16 * NSG_N * LS, 1, 1)))
 __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *B,
         const __global uchar *S, const __global uint *SR, __global ct *C, EPI_ARGS,
         int M, int N, int K) {
-#if FIXED_BYTES == 13 || FIXED_BYTES == 14
+#ifdef TRITS128
+    __local uint trits[256];
+    for (uint index = get_local_id(0); index < 81; index += get_local_size(0)) {
+        uint code = index, decoded = 0;
+#pragma unroll
+        for (int digit = 0; digit < 4; ++digit) {
+            decoded |= (code % 3u == 1 ? 0u : code % 3u == 0 ? 0xb8u : 0x38u) << (digit * 8);
+            code /= 3u;
+        }
+        trits[index] = trits[index + 84] = trits[index + 168] = decoded;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#elif FIXED_BYTES == 13 || FIXED_BYTES == 14
     __local uint fixed_lut[FIXED_BYTES == 13 ? 243 : 81];
     for (uint index = get_local_id(0); index < (FIXED_BYTES == 13 ? 243 : 81); index += get_local_size(0)) {
         uint code = index, masks = 0;
@@ -266,7 +278,47 @@ __kernel void bitcos_fp8s_upcvt_gemv(const __global dt *A, const __global uint *
 #ifdef BC_DUAL_ACC
     acc_t alternate = 0.0f;
 #endif
-#ifdef FIXED_BYTES
+#ifdef TRITS128
+    if (n0 < N) {
+        for (int k = k_begin; k < k_end; k += GS) {
+            uint words[8];
+#ifdef TRIT_TILE
+            const __global uint *tile = B + ((size_t)(k / GS) * N + n0) * 7;
+            const int pitch = 64;
+#else
+            const __global uint *tile = B + (size_t)(k / GS) * N * 7 + n0;
+            const int pitch = N * 4;
+#endif
+            intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)tile, 64, 7, pitch, (int2)(0, 0), words);
+            intel_sub_group_2d_block_read_32b_4r16x1c((__global void *)tile, 64, 7, pitch, (int2)(0, 4), words + 4);
+            const ushort4 activations = intel_sub_group_block_read_us4(A + k / 2);
+            uint8 weights[4];
+#pragma unroll
+            for (int word = 0; word < 6; ++word) {
+                const uchar4 keys = as_uchar4(words[word]);
+#pragma unroll
+                for (int slot = 0; slot < 4; ++slot)
+                    weights[word / 2][(word % 2) * 4 + slot] = trits[keys[slot]];
+                const uint half_codes = (words[word] >> 1) & 0x7f7f7f7fu;
+                const uint present = (half_codes + 0x56565656u) & 0x80808080u;
+                const uint negative = (half_codes + 0x2c2c2c2cu) & 0x80808080u;
+                const uint tail = negative | ((present >> 1) - (present >> 4));
+                weights[3][word + 2] = tail;
+            }
+            weights[3].s0 = trits[words[6] & 255u];
+            weights[3].s1 = trits[(words[6] >> 8) & 255u];
+            float partial;
+            __asm__("{\n"
+                    ".decl Act v_type=G type=ud num_elts=32 align=GRF alias=<%5,0>\n"
+                    "dpas.hf8.hf8.8.1 (M1_NM, 16) %0.0 %%null.0 %1.0 Act(0,0)\n"
+                    "dpas.hf8.hf8.8.1 (M1_NM, 16) %0.0 %0.0 %2.0 Act(0,8)\n"
+                    "dpas.hf8.hf8.8.1 (M1_NM, 16) %0.0 %0.0 %3.0 Act(1,0)\n"
+                    "dpas.hf8.hf8.8.1 (M1_NM, 16) %0.0 %0.0 %4.0 Act(1,8)\n}\n"
+                    : "=rw"(partial) : "rw"(weights[0]), "rw"(weights[1]), "rw"(weights[2]), "rw"(weights[3]), "rw"(activations));
+            acc = fma(partial, convert_float(as_half(as_ushort2(words[6]).y)), acc);
+        }
+    }
+#elif defined(FIXED_BYTES)
     if (n0 < N) {
         for (int k = k_begin; k < k_end; k += STEP) {
             const ushort sw = scale_operand(e4m3_byte(S, N, n0, k / GS));

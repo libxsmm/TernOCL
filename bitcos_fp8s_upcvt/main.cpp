@@ -47,6 +47,7 @@ struct RunConfig {
     double z = 0.40;
     bool validate = true, distinct_sets = false, sign_il = false;
     int fixed_bytes = 0;
+    bool trits128 = false, trit_tile = false;
     int num_sets = 0;
     double weights_gib = 2.0;
     int sgm = 0, nsg = 0, ls = 0;  // 0 = default
@@ -71,7 +72,7 @@ static float e4m3_to_f(uint8_t b) {
 }
 
 // fp32 accumulator gold from the decoded codes; epilogue_ref() follows
-static void compute_gold(const dt16 *A, const Bitcos &b, const uint8_t *S, float *C, int M) {
+static void compute_gold(const dt16 *A, const Bitcos &b, const uint8_t *S, float *C, int M, const dt16 *scales16) {
     const int K = b.K, N = b.N;
 #pragma omp parallel
     {
@@ -87,7 +88,8 @@ static void compute_gold(const dt16 *A, const Bitcos &b, const uint8_t *S, float
                         const int k = g * kGS + p;
                         if (codes[k]) partial += tof(A[(size_t)i * K + k]) * (float)codes[k];
                     }
-                    acc += partial * e4m3_to_f(S[((size_t)(g / 2) * N + j) * 2 + g % 2]);
+                    const float scale = scales16 ? tof(scales16[size_t(g) * N + j]) : e4m3_to_f(S[((size_t)(g / 2) * N + j) * 2 + g % 2]);
+                    acc += partial * scale;
                 }
                 C[(size_t)i * N + j] = acc;
             }
@@ -129,8 +131,45 @@ static std::string read_file(const std::string &p) {
 static void default_tiles(RunConfig &c) {
     if (c.sgm == 0) c.sgm = c.m == 1 ? 1 : (c.m <= 2 ? 2 : (c.m <= 4 ? 4 : 8));
     if (c.nsg == 0) c.nsg = 2;
+    if (c.trits128) {
+        if (c.ls == 0) c.ls = c.k % 512 == 0 ? 4 : 1;
+        return;
+    }
     if (c.ls == 0) c.ls = 4;
     while (c.ls > 1 && c.k % (64 * c.ls)) c.ls /= 2;
+}
+
+static Bitcos pack_trits128(const Bitcos &source, const std::vector<dt16>& scales, bool tile) {
+    Bitcos packed{source.K, source.N, {}, {}};
+    packed.buf.resize(source.bitmap_words() / 4 * 7);
+#pragma omp parallel
+    {
+        std::vector<int8_t> codes(source.K);
+#pragma omp for schedule(static)
+        for (int col = 0; col < source.N; ++col) {
+            bitcos_decode_col(source, col, codes.data());
+            for (int start = 0; start < source.K; start += 128) {
+                uint32_t words[7] = {};
+                for (int byte = 0; byte < 26; ++byte) {
+                    const int8_t *values = codes.data() + start + 4 * byte;
+                    unsigned code = 40 + values[0] + 3 * values[1] + 9 * values[2] + 27 * values[3];
+                    if (byte < 24) {
+                        const int fifth = codes[start + 104 + byte];
+                        code += fifth < 0 ? 168 : 84 * fifth;
+                    }
+                    words[byte / 4] |= code << (8 * (byte % 4));
+                }
+                const size_t group = start / 128;
+                words[6] |= uint32_t(scales[group * source.N + col]) << 16;
+                for (int word = 0; word < 7; ++word) {
+                    const size_t index = tile ? ((group * (source.N / 16) + col / 16) * 7 + word) * 16 + col % 16
+                                              : (group * 7 + word) * source.N + col;
+                    packed.buf[index] = words[word];
+                }
+            }
+        }
+    }
+    return packed;
 }
 
 static Bitcos pack_fixed(const Bitcos &source, int bytes) {
@@ -174,6 +213,11 @@ static Bitcos pack_fixed(const Bitcos &source, int bytes) {
 static void run(RunConfig cfg) {
     const int M = cfg.m, N = cfg.n, K = cfg.k;
     default_tiles(cfg);
+    if (cfg.trits128 && (M != 1 || cfg.sgm != 1 || cfg.mt_m || cfg.fixed_bytes || cfg.sign_il || cfg.ls < 1 ||
+                         K < 128 || K % 128 || (K / 128) % cfg.ls)) {
+        std::cerr << "--trits128 requires single-row GEMV, whole groups per slice and no other layout flags\n";
+        std::exit(1);
+    }
     if (cfg.fixed_bytes && ((cfg.fixed_bytes != 13 && cfg.fixed_bytes != 14 && cfg.fixed_bytes != 16)
             || cfg.mt_m || cfg.sign_il || M != 1 || cfg.sgm != 1)) {
         std::cerr << "--fixed-bytes 13|14|16 requires M=1 GEMV without --sign-il\n";
@@ -202,7 +246,8 @@ static void run(RunConfig cfg) {
 
     std::cout << "Device: " << name << "\n"
               << "Problem: M=" << M << " N=" << N << " K=" << K << " scale_gs=" << kGS
-              << " z=" << cfg.z << " dtype=fp16 scales=e4m3 epilogue=" << cfg.epi.name() << "\n";
+              << " z=" << cfg.z << (cfg.trits128 ? " dtype=e4m3 scales=fp16" : " dtype=fp16 scales=e4m3")
+              << " epilogue=" << cfg.epi.name() << "\n";
     if (cfg.mt_m)
         std::cout << "Tile (mt): sg " << cfg.mt_m << "x" << cfg.mt_n << ", wg " << cfg.wg_m << "x" << cfg.wg_n
                   << " sub-groups, 256 GRF\n";
@@ -220,6 +265,8 @@ static void run(RunConfig cfg) {
                         : std::string())
             + cfg.epi.opts() + " -I " + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1)
             + ". " + cfg.extra_opts;
+    if (cfg.trits128) opts += " -DTRITS128";
+    if (cfg.trit_tile) opts += " -DTRIT_TILE";
     if (cfg.fixed_bytes) opts += " -DFIXED_BYTES=" + std::to_string(cfg.fixed_bytes);
     if (cfg.fixed_bytes == 16) opts += " -DBITCOS_SHFL";
     err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
@@ -239,7 +286,10 @@ static void run(RunConfig cfg) {
     const size_t size_a = (size_t)M * K, size_c = (size_t)M * N, size_s = (size_t)((K / kGS + 1) / 2) * N * 2;
     static std::mt19937 egen(std::random_device{}());
     std::vector<dt16> A(size_a), Oth;
-    std::vector<uint8_t> S(size_s);
+    std::vector<uint8_t> fp8_a(cfg.trits128 ? size_a : 0);
+    const size_t activation_bytes = size_a * (cfg.trits128 ? 1 : 2);
+    std::vector<uint8_t> S(cfg.trits128 ? 1 : size_s);
+    std::vector<dt16> scales16(cfg.trits128 ? size_t(K / kGS) * N : 0);
     std::vector<unsigned char> Bias, Ch(size_c * os);
     Bitcos B, BI;  // BI: the device copy when --sign-il (gold decodes B)
     std::vector<uint32_t> SR;
@@ -247,23 +297,36 @@ static void run(RunConfig cfg) {
     std::mt19937 sgen(std::random_device{}());
     auto fill = [&] {
 #pragma omp parallel for
-        for (size_t i = 0; i < size_a; ++i) A[i] = fromf(rnd_f(-5.0f, 5.0f));
+        for (size_t i = 0; i < size_a; ++i) {
+            const float value = rnd_f(-5.0f, 5.0f);
+            if (cfg.trits128) {
+                const int exponent = std::max(-6, std::ilogb(std::max(std::fabs(value), 0x1p-6f)));
+                const int magnitude = (exponent + 6) * 8 + int(std::nearbyint(std::ldexp(std::fabs(value), 3 - exponent)));
+                fp8_a[i] = uint8_t(magnitude | (value < 0 ? 128 : 0));
+                A[i] = fromf(e4m3_to_f(fp8_a[i]));
+            } else {
+                A[i] = fromf(value);
+            }
+        }
         // positive E4M3 codes 0x30..0x57: 0.5 .. 15 (exponents 6..10)
-        for (size_t i = 0; i < size_s; ++i) S[i] = (uint8_t)(0x30 + sgen() % 0x28);
+        for (auto& scale : S) scale = (uint8_t)(0x30 + sgen() % 0x28);
+        for (auto& scale : scales16) scale = fromf(rnd_f(0.5f, 15.0f));
         B = bitcos_random(K, N, cfg.z, seed++);
-        if (cfg.fixed_bytes) BI = pack_fixed(B, cfg.fixed_bytes);
+        if (cfg.trits128) BI = pack_trits128(B, scales16, cfg.trit_tile);
+        else if (cfg.fixed_bytes) BI = pack_fixed(B, cfg.fixed_bytes);
         else if (cfg.sign_il) BI = bitcos_interleave_signs(B);
-        if (!cfg.fixed_bytes) SR = bitcos_slice_ranks(B, cfg.ls);
+        if (!cfg.fixed_bytes && !cfg.trits128) SR = bitcos_slice_ranks(B, cfg.ls);
         if (SR.empty()) SR.assign(1, 0);
         fill_epilogue_inputs(ep, Oth, Bias, M, N, egen);
     };
     fill();
-    const Bitcos &BD = (cfg.sign_il || cfg.fixed_bytes) ? BI : B;
-    const double wbytes_set = (double)BD.bytes() + size_s;
+    const Bitcos &BD = (cfg.sign_il || cfg.fixed_bytes || cfg.trits128) ? BI : B;
+    const double wbytes_set = (double)BD.bytes() + (cfg.trits128 ? 0 : size_s);
     const int sets = cfg.num_sets > 0 ? cfg.num_sets
                                       : std::max(1, (int)std::ceil(cfg.weights_gib * (1 << 30) / wbytes_set));
-    std::cout << (cfg.fixed_bytes ? "Fixed ternary: measured z " : "BITCOS: measured z ") << std::setprecision(4) << bitcos_zero_density(B) << ", "
-              << 8.0 * BD.bytes() / ((double)K * N) << " bits/weight (+scales)" << (cfg.sign_il ? ", sign-interleaved" : "")
+    std::cout << (cfg.fixed_bytes || cfg.trits128 ? "Fixed ternary: measured z " : "BITCOS: measured z ") << std::setprecision(4) << bitcos_zero_density(B) << ", "
+              << 8.0 * BD.bytes() / ((double)K * N) << (cfg.trits128 ? " bits/weight including scales" : " bits/weight (+scales)")
+              << (cfg.sign_il ? ", sign-interleaved" : "")
               << "; weights "
               << wbytes_set / (1 << 20) << " MiB/set, " << sets << " distinct sets -> " << std::fixed
               << std::setprecision(3) << wbytes_set * sets / (1 << 30) << " GiB\n";
@@ -273,7 +336,7 @@ static void run(RunConfig cfg) {
     std::vector<float> acc_gold;
     auto make_gold = [&](std::vector<unsigned char> &g) {
         acc_gold.resize(size_c);
-        compute_gold(A.data(), B, S.data(), acc_gold.data(), M);
+        compute_gold(A.data(), B, S.data(), acc_gold.data(), M, cfg.trits128 ? scales16.data() : nullptr);
         g.resize(size_c * os);
         epilogue_ref(ep, acc_gold.data(), Oth.data(), Bias.data(), g.data(), M, N);
     };
@@ -289,11 +352,12 @@ static void run(RunConfig cfg) {
             if (cfg.validate) make_gold(gold[s]);
         }
         bbytes[s] = BD.bytes();
-        dA[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_a * 2, A.data(), &err);
+        void *activation = cfg.trits128 ? static_cast<void *>(fp8_a.data()) : static_cast<void *>(A.data());
+        dA[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, activation_bytes, activation, &err);
         CL_CHECK(err);
         dB[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, BD.bytes(), (void *)BD.buf.data(), &err);
         CL_CHECK(err);
-        dS[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size_s, S.data(), &err);
+        dS[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, S.size(), S.data(), &err);
         CL_CHECK(err);
         dSR[s] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, SR.size() * 4, SR.data(), &err);
         CL_CHECK(err);
@@ -379,11 +443,11 @@ static void run(RunConfig cfg) {
     if (timed) {
         const double dms = dev_ns / 1e6 / timed, hms = host_ms / timed;
         // actual bytes: A + BITCOS buffer + scales + C (+ epilogue operands)
-        const double bytes = (double)M * K * 2 + bsum / timed + (double)(K / kGS) * N
+        const double bytes = activation_bytes + bsum / timed + (cfg.trits128 ? 0 : (double)(K / kGS) * N)
                 + (double)M * N * os + (ep.needs_other() ? (double)M * N * 2 : 0.0)
                 + (ep.needs_bias() ? (double)N * os : 0.0);
         // int2-equivalent bytes (2 bits/weight), the throughput at the same weight count
-        const double bytes_i2 = bytes - bsum / timed + (double)K * N / 4.0;
+        const double bytes_i2 = bytes - bsum / timed + (double)K * N / 4.0 + scales16.size() * 2;
         const double gib = 1024.0 * 1024.0 * 1024.0, flop = 2.0 * M * N * K;
         std::cout << std::fixed << std::setprecision(5)
                   << "Avg host  time: " << hms << " ms (" << flop / (hms * 1e-3) / 1e9 << " GFLOPS)\n"
@@ -445,6 +509,8 @@ int main(int argc, char **argv) {
         else if (a == "--no-validate") cfg.validate = false;
         else if (a == "--distinct-sets") cfg.distinct_sets = true;
         else if (a == "--sign-il") cfg.sign_il = true;
+        else if (a == "--trits128") cfg.trits128 = true;
+        else if (a == "--trit-tile") cfg.trit_tile = cfg.trits128 = true;
         else if (a == "--fixed-bytes" && i + 1 < argc) cfg.fixed_bytes = ival(i);
         else if (a == "--sgm" && i + 1 < argc) cfg.sgm = ival(i);
         else if (a == "--nsg" && i + 1 < argc) cfg.nsg = ival(i);
@@ -470,6 +536,7 @@ int main(int argc, char **argv) {
                       << " [--m M] [--n N] [--k K] [--z Z] [--iters N] [--no-validate]\n"
                          "       [--distinct-sets] [--sets N | --weights-gib G] [--sgm 1|2|4|8] [--wgn W | --nsg S] [--ls L]\n"
                          "       [--mt-m 8k --mt-n 16k --wg-m W --wg-n W] [--sign-il | --fixed-bytes 13|14|16]\n"
+                         "       [--trits128 [--trit-tile]]\n"
                          "       [--cl file.cl] [--opts \"-D...\"] [--build-log]\n"
                          "       [--postop 0|1|2|3|4] [--out-f32] [--trace file] [--pace-ms MS] [--nowait]\n";
             return a == "-h" || a == "--help" ? 0 : 1;
