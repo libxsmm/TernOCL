@@ -1,0 +1,473 @@
+// Block-parallel row phases of the prefill megakernel: one sub-group per (row, 1024-block) task, the block's
+// Hadamard in registers (fwht1024), no work-group barriers; the 60 prompt rows no longer serialize on 32 groups.
+#ifndef PM_ROWS_CLH
+#define PM_ROWS_CLH
+
+#define PM_TASKS(n) for (int task = pm_slot(1); task < (n); task += pm_nsg_total())
+
+// int8 A + scales of 1024-block b of row t from Hadamard output v (x sc), rounded through fp16 like quant_a's input
+inline void pm_quant_blk(float v[64], float sc, int K, int t, int b, int M, __global char *Aq, __global ushort *SA) {
+    const int lane = get_sub_group_local_id();
+    __global char *q = Aq + (size_t)t * K + b * 1024 + lane;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        float a[8], mx = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a[i] = convert_float(convert_half(v[8 * g + i] * sc));
+            mx = fmax(mx, fabs(a[i]));
+        }
+        mx = sub_group_reduce_max(mx);
+        const half sh = convert_half(127.0f / fmax(mx, QEPS));
+        if (lane == 0) SA[(size_t)(b * 8 + g) * LDSA(M) + t] = as_ushort(sh);
+        const float f = convert_float(sh);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[(8 * g + i) * 16] = convert_char_sat_rte(a[i] * f);
+    }
+}
+
+// rmsnorm(x) * w_signed (XS for GDN layers), Hadamard, int8 for block b of row t; every task recomputes 1/rms
+PM_ROW_ATTR void pm_norm_blk(const __global float *X, const __global float *ws, __global half *XS, int t, int b,
+                             int M, __global char *Aq, __global ushort *SA) {
+    const int lane = get_sub_group_local_id();
+    const __global float *x = X + (size_t)t * E_DIM;
+    float8 s8 = 0.0f;
+#pragma unroll 8
+    for (int i = 0; i < E_DIM / 128; ++i) {
+        const float8 a = vload8(i * 16 + lane, x);
+        s8 += a * a;
+    }
+    const float rinv = rsqrt(sub_group_reduce_add(((s8.s0 + s8.s1) + (s8.s2 + s8.s3)) + ((s8.s4 + s8.s5) + (s8.s6 + s8.s7))) / E_DIM + EPS);
+    float v[64];
+#pragma unroll
+    for (int m = 0; m < 64; ++m) {
+        const int e = b * 1024 + m * 16 + lane;
+        v[m] = x[e] * ws[e];
+    }
+    if (XS)
+#pragma unroll
+        for (int m = 0; m < 64; ++m) XS[(size_t)t * E_DIM + b * 1024 + m * 16 + lane] = convert_half(v[m] * rinv);
+    fwht1024(v);
+    pm_quant_blk(v, rinv * (1.0f / 32.0f), E_DIM, t, b, M, Aq, SA);
+}
+
+PM_ROW_ATTR void pm_swiglu_blk(const __global pm_t *P, int t, int b, int M) {
+    const int lane = get_sub_group_local_id();
+    const __global float *g = PGF(P->gu) + (size_t)t * 2 * FF_DIM + b * 1024 + lane;
+    float v[64];
+#pragma unroll
+    for (int m = 0; m < 64; ++m) v[m] = mk_silu(g[m * 16]) * g[FF_DIM + m * 16];
+    fwht1024(v);
+    pm_quant_blk(v, 1.0f / 32.0f, FF_DIM, t, b, M, (__global char *)P->Aq, (__global ushort *)P->SA);
+}
+
+// GDN output block b (8 grouped v-heads): per-head RMSNorm * ssm_norm * silu(z), signs, Hadamard, int8
+PM_ROW_ATTR void pm_gdn_out_blk(const __global model_t *Mp, const __global layer_t *L, const __global pm_t *P, int t,
+                                int b, int M) {
+    const int lane = get_sub_group_local_id();
+    const __global float *o = PGF(P->O) + (size_t)t * VAL_DIM, *z = PGF(P->out1) + (size_t)t * 16384 + QKV_DIM;
+    const __global float *nw = CF32(L->ssm_norm), *sign6144 = CF32(Mp->sign6144);
+    float rj[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int gh = b * 8 + q, j = (gh % 3) * N_HK + gh / 3;
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += o[j * 128 + i * 16 + lane] * o[j * 128 + i * 16 + lane];
+        rj[q] = rsqrt(sub_group_reduce_add(s) / 128 + EPS);
+    }
+    float v[64];
+#pragma unroll
+    for (int m = 0; m < 64; ++m) {
+        const int q = m / 8, gh = b * 8 + q, j = (gh % 3) * N_HK + gh / 3, d = (m % 8) * 16 + lane;
+        v[m] = o[j * 128 + d] * rj[q] * nw[d] * mk_silu(z[j * 128 + d]) * sign6144[b * 1024 + m * 16 + lane];
+    }
+    fwht1024(v);
+    pm_quant_blk(v, 1.0f / 32.0f, VAL_DIM, t, b, M, (__global char *)P->Aq, (__global ushort *)P->SA);
+}
+
+// causal attention of query t for the 4 q-heads of output block b, online softmax over 16-key chunks: keys on lanes
+// for the scores (q broadcast from registers), dims on lanes for P.V; no score storage, any prompt length
+PM_ROW_ATTR void pm_attn_blk(const __global model_t *Mp, const __global layer_t *L, const __global pm_t *P, int t,
+                             int b, int M) {
+    const int lane = get_sub_group_local_id(), nk = t + 1, ld = N_Q * 512 + 2 * N_KV * HEAD_D;
+    const __global half *kc = (const __global half *)L->kcache, *vc = (const __global half *)L->vcache;
+    const __global float *out1 = PGF(P->out1) + (size_t)t * ld, *sign6144 = CF32(Mp->sign6144);
+    float v[64];
+#pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        const int hq = b * 4 + hh, g = hq / 6;
+        const __global float *q = PGF(P->Q) + ((size_t)t * N_Q + hq) * HEAD_D;
+        float qr[16], acc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) qr[i] = q[i * 16 + lane], acc[i] = 0.0f;
+        float mx = -INFINITY, sum = 0.0f;
+        for (int c0 = 0; c0 < nk; c0 += 16) {
+            const int tt = c0 + lane;
+            float s = -INFINITY;
+            if (tt < nk) {
+                const __global half *kr = kc + ((size_t)tt * N_KV + g) * HEAD_D;
+                s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float16 k16 = vload_half16(i, kr);
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) s += k16[j] * sub_group_broadcast(qr[i], j);
+                }
+            }
+            const float mn = fmax(mx, sub_group_reduce_max(s)), r = exp(mx - mn);
+            const float p = tt < nk ? exp(s - mn) : 0.0f;
+            sum = sum * r + sub_group_reduce_add(p);
+            mx = mn;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) acc[i] *= r;
+            const int nj = min(16, nk - c0);
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                if (j < nj) {
+                    const float pj = sub_group_broadcast(p, j);
+                    const __global ushort *vr = (const __global ushort *)(vc + ((size_t)(c0 + j) * N_KV + g) * HEAD_D);
+                    const ushort8 u0 = intel_sub_group_block_read_us8(vr), u1 = intel_sub_group_block_read_us8(vr + 128);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[i] += pj * convert_float(as_half(u0[i]));
+                        acc[8 + i] += pj * convert_float(as_half(u1[i]));
+                    }
+                }
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int d = i * 16 + lane, e = hq * HEAD_D + d;
+            v[hh * 16 + i] = acc[i] / sum * mk_sigmoid(out1[hq * 512 + 256 + d]) * sign6144[e];
+        }
+    }
+    fwht1024(v);
+    pm_quant_blk(v, 1.0f / 32.0f, VAL_DIM, t, b, M, (__global char *)P->Aq, (__global ushort *)P->SA);
+}
+
+#ifdef PM_ATTN_SLM  // two-pass softmax, scores in SLM (prompts <= 512 tokens)
+// causal attention of query t for the 4 q-heads of output block b: keys on lanes for the scores (q broadcast),
+// dims on lanes for P.V; probabilities through the sub-group's SLM slice scr[PF_MAXQ]
+PM_ROW_ATTR void pm_attn_blk_slm(const __global model_t *Mp, const __global layer_t *L, const __global pm_t *P, int t,
+                             int b, int M, __local float *scr) {
+    const int lane = get_sub_group_local_id(), nk = t + 1, ld = N_Q * 512 + 2 * N_KV * HEAD_D;
+    const __global half *kc = (const __global half *)L->kcache, *vc = (const __global half *)L->vcache;
+    const __global float *out1 = PGF(P->out1) + (size_t)t * ld, *sign6144 = CF32(Mp->sign6144);
+    float v[64];
+#pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        const int hq = b * 4 + hh, g = hq / 6;
+        const __global float *q = PGF(P->Q) + ((size_t)t * N_Q + hq) * HEAD_D;
+        float qr[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) qr[i] = q[i * 16 + lane];
+        float mx = -INFINITY;
+        for (int c0 = 0; c0 < nk; c0 += 16) {
+            const int tt = c0 + lane;
+            if (tt < nk) {
+                const __global half *kr = kc + ((size_t)tt * N_KV + g) * HEAD_D;
+                float s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float16 k16 = vload_half16(i, kr);
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) s += k16[j] * sub_group_broadcast(qr[i], j);
+                }
+                scr[tt] = s;
+                mx = fmax(mx, s);
+            }
+        }
+        mx = sub_group_reduce_max(mx);
+        float sum = 0.0f;
+        for (int tt = lane; tt < nk; tt += 16) {
+            const float e = exp(scr[tt] - mx);
+            scr[tt] = e;
+            sum += e;
+        }
+        sum = sub_group_reduce_add(sum);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        float acc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+#pragma unroll 4
+        for (int tt = 0; tt < nk; ++tt) {
+            const float p = scr[tt];
+            const __global ushort *vr = (const __global ushort *)(vc + ((size_t)tt * N_KV + g) * HEAD_D);
+            const ushort8 u0 = intel_sub_group_block_read_us8(vr), u1 = intel_sub_group_block_read_us8(vr + 128);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i] += p * convert_float(as_half(u0[i]));
+                acc[8 + i] += p * convert_float(as_half(u1[i]));
+            }
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int d = i * 16 + lane, e = hq * HEAD_D + d;
+            v[hh * 16 + i] = acc[i] / sum * mk_sigmoid(out1[hq * 512 + 256 + d]) * sign6144[e];
+        }
+    }
+    fwht1024(v);
+    pm_quant_blk(v, 1.0f / 32.0f, VAL_DIM, t, b, M, (__global char *)P->Aq, (__global ushort *)P->SA);
+}
+
+
+// one q-head of query t, scores in the sub-group's SLM slice scr[512]; O[t][hq] = softmax(QK) V (then pm_attn_out_blk)
+PM_ROW_ATTR void pm_attn_head_slm(const __global layer_t *L, const __global pm_t *P, int t, int hq, __local float *scr) {
+    const int lane = get_sub_group_local_id(), nk = t + 1, g = hq / 6;
+    const __global half *kc = (const __global half *)L->kcache, *vc = (const __global half *)L->vcache;
+    const __global float *q = PGF(P->Q) + ((size_t)t * N_Q + hq) * HEAD_D;
+    float qr[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) qr[i] = q[i * 16 + lane];
+    float mx = -INFINITY;
+    for (int c0 = 0; c0 < nk; c0 += 16) {
+        const int tt = c0 + lane;
+        if (tt < nk) {
+            const __global half *kr = kc + ((size_t)tt * N_KV + g) * HEAD_D;
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float16 k16 = vload_half16(i, kr);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) s += k16[j] * sub_group_broadcast(qr[i], j);
+            }
+            scr[tt] = s;
+            mx = fmax(mx, s);
+        }
+    }
+    mx = sub_group_reduce_max(mx);
+    float sum = 0.0f;
+    for (int tt = lane; tt < nk; tt += 16) {
+        const float e = exp(scr[tt] - mx);
+        scr[tt] = e;
+        sum += e;
+    }
+    sum = sub_group_reduce_add(sum);
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    float acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+#pragma unroll 4
+    for (int tt = 0; tt < nk; ++tt) {
+        const float p = scr[tt];
+        const __global ushort *vr = (const __global ushort *)(vc + ((size_t)tt * N_KV + g) * HEAD_D);
+        const ushort8 u0 = intel_sub_group_block_read_us8(vr), u1 = intel_sub_group_block_read_us8(vr + 128);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] += p * convert_float(as_half(u0[i]));
+            acc[8 + i] += p * convert_float(as_half(u1[i]));
+        }
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    __global float *o = PGF(P->O) + (size_t)t * VAL_DIM + hq * HEAD_D + lane;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i * 16] = acc[i] / sum;
+}
+#endif
+
+// conv1d + SiLU of 128 channels c (q/k heads: L2-normed, q x 1/sqrt(128)); task c == 0 also does decay / beta
+PM_ROW_ATTR void pm_gdn_prep_blk(const __global layer_t *L, const __global pm_t *P, int t, int c, int M) {
+    const int lane = get_sub_group_local_id();
+    const __global float *out1 = PGF(P->out1), *convw = CF32(L->conv_w);
+    __global float *nst = F32(L->conv_state) + (M & 1) * 3 * QKV_DIM;
+    float y[8], ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int ch = c * 128 + i * 16 + lane;
+        float x[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) x[k] = t - 3 + k >= 0 ? out1[(size_t)(t - 3 + k) * 16384 + ch] : 0.0f;
+        const float4 w4 = vload4(ch, convw);
+        y[i] = mk_silu(w4.x * x[0] + w4.y * x[1] + w4.z * x[2] + w4.w * x[3]);
+        ss += y[i] * y[i];
+        if (t == M - 1) nst[ch] = x[1], nst[QKV_DIM + ch] = x[2], nst[2 * QKV_DIM + ch] = x[3];
+    }
+    if (c < 2 * N_HK) {
+        const float sc = rsqrt(sub_group_reduce_add(ss) + EPS) * (c < N_HK ? 0.08838834764831845f : 1.0f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) PGF(P->QK)[((size_t)t * 2 * N_HK + c) * 128 + i * 16 + lane] = y[i] * sc;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) PGF(P->Vv)[(size_t)t * VAL_DIM + (c - 2 * N_HK) * 128 + i * 16 + lane] = y[i];
+    }
+    if (c == 0) {
+        const __global float *ab = PGF(P->ab);
+        __global float *DB = PGF(P->DB);
+        for (int h = lane; h < N_HV; h += 16) {
+            const float a = ab[t * 96 + h] + CF32(L->dt_bias)[h];
+            const float sp = a > 20.0f ? a : log1p(exp(a));
+            DB[t * 96 + h] = exp(sp * CF32(L->ssm_a)[h]);
+            DB[t * 96 + 48 + h] = mk_sigmoid(ab[t * 96 + 48 + h]);
+        }
+    }
+}
+
+// gated delta rule over the prompt for 16 state columns of v-head h (task = h * 8 + column group): a lane owns
+// one column, all 128 k rows in registers, k / q broadcast from registers; no cross-lane reductions per token
+PM_ROW_ATTR void pm_gdn_scan16(const __global layer_t *L, const __global pm_t *P, int M, int task) {
+    const int lane = get_sub_group_local_id(), h = task / 8, c = (task % 8) * 16 + lane, kh = h % N_HK;
+    const __global float *QK = PGF(P->QK), *Vv = PGF(P->Vv), *DB = PGF(P->DB);
+    __global float *o = PGF(P->O);
+    __global float *Sp = F32(L->state) + (size_t)h * 128 * 128 + c;
+    float S[128];
+#pragma unroll
+    for (int k = 0; k < 128; ++k) S[k] = Sp[k * 128];
+    float dec = DB[h], beta = DB[48 + h], vv = Vv[h * 128 + c], kk[8], qq[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) kk[i] = QK[(N_HK + kh) * 128 + i * 16 + lane], qq[i] = QK[kh * 128 + i * 16 + lane];
+    for (int t = 0; t < M; ++t) {
+        const int tn = min(t + 1, M - 1);
+        const float decn = DB[tn * 96 + h], betan = DB[tn * 96 + 48 + h], vvn = Vv[(size_t)tn * VAL_DIM + h * 128 + c];
+        const __global float *qr = QK + ((size_t)tn * 2 * N_HK + kh) * 128, *kr = qr + N_HK * 128;
+        float kkn[8], qqn[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kkn[i] = kr[i * 16 + lane], qqn[i] = qr[i * 16 + lane];
+        float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < 128; ++k) {
+            S[k] *= dec;
+            kv[k & 3] += S[k] * sub_group_broadcast(kk[k / 16], k % 16);
+        }
+        const float d = (vv - ((kv[0] + kv[1]) + (kv[2] + kv[3]))) * beta;
+        float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < 128; ++k) {
+            S[k] += sub_group_broadcast(kk[k / 16], k % 16) * d;
+            ov[k & 3] += S[k] * sub_group_broadcast(qq[k / 16], k % 16);
+        }
+        o[(size_t)t * VAL_DIM + h * 128 + c] = (ov[0] + ov[1]) + (ov[2] + ov[3]);
+        dec = decn, beta = betan, vv = vvn;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kk[i] = kkn[i], qq[i] = qqn[i];
+    }
+#pragma unroll
+    for (int k = 0; k < 128; ++k) Sp[k * 128] = S[k];
+}
+
+// as pm_gdn_scan16 with lanes = 8 columns x 2 k-halves (64 k rows each), 768 tasks: half the serial chain per lane,
+// one xor-shuffle per reduction (task = h * 16 + column group)
+PM_ROW_ATTR void pm_gdn_scan8x2(const __global layer_t *L, const __global pm_t *P, int M, int task) {
+    const int lane = get_sub_group_local_id(), kh2 = lane >> 3, h = task / 16, c = (task % 16) * 8 + (lane & 7);
+    const int kh = h % N_HK;
+    const __global float *QK = PGF(P->QK), *Vv = PGF(P->Vv), *DB = PGF(P->DB);
+    __global float *Sp = F32(L->state) + (size_t)h * 128 * 128 + (size_t)kh2 * 64 * 128 + c;
+    float S[64];
+#pragma unroll
+    for (int k = 0; k < 64; ++k) S[k] = Sp[k * 128];
+    for (int t = 0; t < M; ++t) {
+        const float dec = DB[t * 96 + h], beta = DB[t * 96 + 48 + h];
+        const __global float *qr = QK + ((size_t)t * 2 * N_HK + kh) * 128 + kh2 * 64, *kr = qr + N_HK * 128;
+        const float vv = Vv[(size_t)t * VAL_DIM + h * 128 + c];
+        float kk[64], qq[64];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float16 a = vload16(i, kr), b = vload16(i, qr);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) kk[i * 16 + j] = a[j], qq[i * 16 + j] = b[j];
+        }
+        float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < 64; ++k) {
+            S[k] *= dec;
+            kv[k & 3] += S[k] * kk[k];
+        }
+        float kvs = (kv[0] + kv[1]) + (kv[2] + kv[3]);
+        kvs += sub_group_shuffle_xor(kvs, 8);
+        const float d = (vv - kvs) * beta;
+        float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < 64; ++k) {
+            S[k] += kk[k] * d;
+            ov[k & 3] += S[k] * qq[k];
+        }
+        float ovs = (ov[0] + ov[1]) + (ov[2] + ov[3]);
+        ovs += sub_group_shuffle_xor(ovs, 8);
+        if (kh2 == 0) PGF(P->O)[(size_t)t * VAL_DIM + h * 128 + c] = ovs;
+    }
+#pragma unroll
+    for (int k = 0; k < 64; ++k) Sp[k * 128] = S[k];
+}
+// sums x[0..7] over the 16 lanes in 8 xor-shuffles (instead of 8 sub-group reductions): lanes 2c, 2c+1 end up
+// with the total of column c = (lane >> 1) & 7
+inline float pm_treduce8(const float x[8]) {
+    const int lane = get_sub_group_local_id();
+    const bool b3 = lane & 8, b2 = lane & 4, b1 = lane & 2;
+    float y[4], z[2];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) y[c] = (b3 ? x[c + 4] : x[c]) + sub_group_shuffle_xor(b3 ? x[c] : x[c + 4], 8);
+#pragma unroll
+    for (int c = 0; c < 2; ++c) z[c] = (b2 ? y[c + 2] : y[c]) + sub_group_shuffle_xor(b2 ? y[c] : y[c + 2], 4);
+    const float w = (b1 ? z[1] : z[0]) + sub_group_shuffle_xor(b1 ? z[0] : z[1], 2);
+    return w + sub_group_shuffle_xor(w, 1);
+}
+
+// gated delta rule, 8 state columns of v-head h per sub-group (lane = k rows lane + 16 i, task = h * 16 + group);
+// the next token's k, q, v, decay, beta load while the current token computes; transpose-reductions
+PM_ROW_ATTR void pm_gdn_scan_t8(const __global layer_t *L, const __global pm_t *P, int M, int task) {
+    const int lane = get_sub_group_local_id(), h = task / 16, v0 = (task % 16) * 8, kh = h % N_HK;
+    const int col = (lane >> 1) & 7;
+    const __global float *QK = PGF(P->QK), *Vv = PGF(P->Vv), *DB = PGF(P->DB);
+    __global float *o = PGF(P->O) + h * 128 + v0 + col;
+    __global float *Sp = F32(L->state) + (size_t)h * 128 * 128 + v0;
+    float8 S[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) S[i] = vload8(0, Sp + (size_t)(lane + 16 * i) * 128);
+    float kk[8], qq[8], dec = DB[h], beta = DB[48 + h], vv = Vv[h * 128 + v0 + col];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) kk[i] = QK[(N_HK + kh) * 128 + lane + 16 * i], qq[i] = QK[kh * 128 + lane + 16 * i];
+    for (int t = 0; t < M; ++t) {
+        const int tn = min(t + 1, M - 1);
+        const __global float *qr = QK + ((size_t)tn * 2 * N_HK + kh) * 128, *kr = qr + N_HK * 128;
+        float kkn[8], qqn[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kkn[i] = kr[lane + 16 * i], qqn[i] = qr[lane + 16 * i];
+        const float decn = DB[tn * 96 + h], betan = DB[tn * 96 + 48 + h];
+        const float vvn = Vv[(size_t)tn * VAL_DIM + h * 128 + v0 + col];
+        float8 kv8 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) S[i] *= dec, kv8 += S[i] * kk[i];
+        float kv[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) kv[c] = kv8[c];
+        const float dl = (vv - pm_treduce8(kv)) * beta;
+        float8 d;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) d[c] = sub_group_broadcast(dl, 2 * c);
+        float8 ov8 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) S[i] += kk[i] * d, ov8 += S[i] * qq[i];
+        float ov[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) ov[c] = ov8[c];
+        const float os = pm_treduce8(ov);
+        if (!(lane & 1)) o[(size_t)t * VAL_DIM] = os;
+        dec = decn, beta = betan, vv = vvn;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kk[i] = kkn[i], qq[i] = qqn[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) vstore8(S[i], 0, Sp + (size_t)(lane + 16 * i) * 128);
+}
+#include "fattn.clh"
+#define FATTN_NT 16  // two attention teams per 32-sub-group work-group
+#ifdef PM_FATTN_NOINLINE
+#define FATTN_ATTR __attribute__((noinline))
+#endif
+#include "fattn_wg.clh"
+
+// attention output block b of row t after fattn_task: sigmoid gate, signs, Hadamard, int8
+PM_ROW_ATTR void pm_attn_out_blk(const __global model_t *Mp, const __global pm_t *P, int t, int b, int M) {
+    const int lane = get_sub_group_local_id(), ld = N_Q * 512 + 2 * N_KV * HEAD_D;
+    const __global float *o = PGF(P->O) + (size_t)t * VAL_DIM, *out1 = PGF(P->out1) + (size_t)t * ld;
+    const __global float *sign6144 = CF32(Mp->sign6144);
+    float v[64];
+#pragma unroll
+    for (int m = 0; m < 64; ++m) {
+        const int e = b * 1024 + m * 16 + lane;
+        v[m] = o[e] * mk_sigmoid(out1[(e >> 8) * 512 + 256 + (e & 255)]) * sign6144[e];
+    }
+    fwht1024(v);
+    pm_quant_blk(v, 1.0f / 32.0f, VAL_DIM, t, b, M, (__global char *)P->Aq, (__global ushort *)P->SA);
+}
+#endif

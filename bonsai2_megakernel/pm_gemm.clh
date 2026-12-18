@@ -1,0 +1,428 @@
+// int2 x int8 DPAS GEMM as a device function (TernOCL int2_int8_gemm_mt, QMODE 0) for persistent kernels:
+// tile shape cfg (see PM_CFGS), tiles spread over the grid's sub-groups by map
+#ifndef PM_GEMM_CLH
+#define PM_GEMM_CLH
+#ifndef LDSA
+#define LDSA(M) (((M) + 31) & ~31)
+#endif
+#define PM_CAT_(a, b, c) a##b##x##c
+#define PM_CAT(a, b, c) PM_CAT_(a, b, c)
+
+#ifndef PM_TILE_ATTR
+#define PM_TILE_ATTR inline
+#endif
+#ifndef PM_CFGS
+#define PM_CFGS 255 /* tile shapes to instantiate (bit = cfg) */
+#endif
+#ifndef PM_SK
+#define PM_SK 1 /* instantiate the stream-K (atomic) variants */
+#endif
+#if (PM_CFGS >> 0) & 1
+#define PMB 4
+#define PNB 1
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 0) & 1 && PM_SK
+#define PMB 4
+#define PNB 1
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 1) & 1
+#define PMB 1
+#define PNB 8
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 1) & 1 && PM_SK
+#define PMB 1
+#define PNB 8
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 2) & 1
+#define PMB 4
+#define PNB 2
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 2) & 1 && PM_SK
+#define PMB 4
+#define PNB 2
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 3) & 1
+#define PMB 2
+#define PNB 2
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 3) & 1 && PM_SK
+#define PMB 2
+#define PNB 2
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 4) & 1
+#define PMB 1
+#define PNB 4
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 4) & 1 && PM_SK
+#define PMB 1
+#define PNB 4
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 5) & 1
+#define PMB 2
+#define PNB 1
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 5) & 1 && PM_SK
+#define PMB 2
+#define PNB 1
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 6) & 1
+#define PMB 2
+#define PNB 4
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 6) & 1 && PM_SK
+#define PMB 2
+#define PNB 4
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 7) & 1
+#define PMB 4
+#define PNB 4
+#define PATOM 0
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+#if (PM_CFGS >> 7) & 1 && PM_SK
+#define PMB 4
+#define PNB 4
+#define PATOM 1
+#include "pm_tile.clh"
+#undef PMB
+#undef PNB
+#undef PATOM
+#endif
+
+inline int pm_nsg_total(void) { return get_num_groups(0) * NSG; }
+inline int pm_sgid(void) { return get_group_id(0) * NSG + get_sub_group_id(); }
+
+// sub-group slot of this sub-group under map: 0 = work-group-major, 1 = work-group-minor (neighbouring tiles
+// on different Xe cores), 2 = quads of sub-groups work-group-minor (like 64-thread work-groups)
+inline int pm_slot(int map) {
+    const int G = get_num_groups(0), wg = get_group_id(0), sg = get_sub_group_id();
+    if (map == 1) return sg * G + wg;
+    if (map == 2) return (sg >> 2) * (G * 4) + wg * 4 + (sg & 3);
+    return wg * NSG + sg;
+}
+
+inline int pm_tm(int cfg) { return cfg == 0 || cfg == 2 || cfg == 7 ? 32 : cfg == 3 || cfg == 5 || cfg == 6 ? 16 : 8; }
+inline int pm_tn(int cfg) { return cfg == 1 ? 128 : cfg == 4 || cfg >= 6 ? 64 : cfg == 2 || cfg == 3 ? 32 : 16; }
+
+#define PM_TC(c, mb, nb, A)                                                                                       \
+    if (cfg == c) {                                                                                               \
+        pm_tile_##mb##x##nb##_x##A(Aq, SA, b, sb, C, accumulate, M, N, K, m0, n0, s0, s1);                         \
+        return;                                                                                                   \
+    }
+inline void pm_tile_cfg(int cfg, const __global char *Aq, const __global ushort *SA, const __global uint *b,
+                        const __global ushort *sb, __global float *C, int accumulate, int M, int N, int K, int m0,
+                        int n0, int s0, int s1, int atomic) {
+#if PM_SK
+    if (atomic) {
+#if PM_CFGS & 1
+        PM_TC(0, 4, 1, 1)
+#endif
+#if (PM_CFGS >> 1) & 1
+        PM_TC(1, 1, 8, 1)
+#endif
+#if (PM_CFGS >> 2) & 1
+        PM_TC(2, 4, 2, 1)
+#endif
+#if (PM_CFGS >> 3) & 1
+        PM_TC(3, 2, 2, 1)
+#endif
+#if (PM_CFGS >> 4) & 1
+        PM_TC(4, 1, 4, 1)
+#endif
+#if (PM_CFGS >> 5) & 1
+        PM_TC(5, 2, 1, 1)
+#endif
+#if (PM_CFGS >> 6) & 1
+        PM_TC(6, 2, 4, 1)
+#endif
+#if (PM_CFGS >> 7) & 1
+        PM_TC(7, 4, 4, 1)
+#endif
+        return;
+    }
+#endif
+#if PM_CFGS & 1
+    PM_TC(0, 4, 1, 0)
+#endif
+#if (PM_CFGS >> 1) & 1
+    PM_TC(1, 1, 8, 0)
+#endif
+#if (PM_CFGS >> 2) & 1
+    PM_TC(2, 4, 2, 0)
+#endif
+#if (PM_CFGS >> 3) & 1
+    PM_TC(3, 2, 2, 0)
+#endif
+#if (PM_CFGS >> 4) & 1
+    PM_TC(4, 1, 4, 0)
+#endif
+#if (PM_CFGS >> 5) & 1
+    PM_TC(5, 2, 1, 0)
+#endif
+#if (PM_CFGS >> 6) & 1
+    PM_TC(6, 2, 4, 0)
+#endif
+#if (PM_CFGS >> 7) & 1
+    PM_TC(7, 4, 4, 0)
+#endif
+}
+
+// cfg: 0 = 32x16, 1 = 8x128, 2 = 32x32, 3 = 16x32, 4 = 8x64, 5 = 16x16, 6 = 16x64, 7 = 32x64 (rows x columns per sub-group).
+// sk: whole tiles for the full rounds, the last partial round stream-K (equal (tile, 128-group) slices per
+// sub-group, fp32 atomics); C's tail tiles must be zero (pm_zero_tail) unless accumulating.
+inline void pm_gemm(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *C,
+                    int accumulate, int M, int N, int K, int cfg, int map, int sk) {
+    const int tm = pm_tm(cfg), tn = pm_tn(cfg);
+    const int mbt = (M + tm - 1) / tm, nt = mbt * (N / tn), T = pm_nsg_total(), slot = pm_slot(map);
+    const int full = sk ? nt / T * T : nt, KG = K / 128;
+    const __global uint *b = (const __global uint *)B;
+    const __global ushort *sb = (const __global ushort *)SB;
+    for (int tile = slot; tile < full; tile += T)
+        pm_tile_cfg(cfg, Aq, SA, b, sb, C, accumulate, M, N, K, (tile % mbt) * tm, (tile / mbt) * tn, 0, KG, 0);
+#if PM_SK
+    if (full == nt) return;
+    const long W = (long)(nt - full) * KG;
+    const int u1 = (int)(W * (slot + 1) / T);
+    for (int u = (int)(W * slot / T); u < u1;) {
+        const int tile = full + u / KG, s0 = u % KG, s1 = min(KG, s0 + (u1 - u));
+        pm_tile_cfg(cfg, Aq, SA, b, sb, C, accumulate, M, N, K, (tile % mbt) * tm, (tile / mbt) * tn, s0, s1, 1);
+        u += s1 - s0;
+    }
+#endif
+}
+
+// X += A * W with K split into S slices: slice 0 accumulates into X, slice p > 0 stores into
+// part[p - 1] (folded into X later by pm_fold_row); p-major task order keeps neighbours on the same K range
+inline void pm_gemm_split(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *X,
+                          __global float *part, int M, int N, int K, int cfg, int map, int S) {
+    const int tm = pm_tm(cfg), tn = pm_tn(cfg);
+    const int mbt = (M + tm - 1) / tm, nt = mbt * (N / tn), T = pm_nsg_total(), KG = K / 128;
+    const __global uint *b = (const __global uint *)B;
+    const __global ushort *sb = (const __global ushort *)SB;
+    for (int task = pm_slot(map); task < nt * S; task += T) {
+        const int p = task / nt, tile = task % nt;
+        __global float *C = p ? part + (size_t)(p - 1) * M * N : X;
+        pm_tile_cfg(cfg, Aq, SA, b, sb, C, p == 0, M, N, K, (tile % mbt) * tm, (tile / mbt) * tn, p * KG / S,
+                    (p + 1) * KG / S, 0);
+    }
+}
+
+// X += A * W, 8 x 64 tiles, stream-K over (tile, 128-group) units with a deterministic fix-up: a sub-group's
+// first piece of a tile it doesn't start goes to part[slot] + flag[slot] = epoch; the tile's first sub-group
+// computes its piece last, then adds the later pieces in slot order and stores. flag[] zeroed per launch.
+inline void pm_sk_acc(const __global char *Aq, const __global ushort *SA, const __global uint *B,
+                      const __global ushort *SB, int M, int N, int K, int m0, int n0, int s0, int s1, float8 *acc) {
+    for (int s = s0; s < s1; ++s) {
+        uint w[4][8];
+        float sb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)B, N * 4, K / 16, N * 4,
+                                                     (int2)(n0 + 16 * j, s * 8), w[j]);
+            ushort t;
+            intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SB, N * 2, K / 128, N * 2,
+                                                     (int2)(n0 + 16 * j, s), &t);
+            sb[j] = convert_float(as_half(t));
+        }
+        ushort t2[2][16];
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)Aq, K, M, K, (int2)(s * 64 + 32 * h, m0), t2[h]);
+        short8 aq[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) aq[c] = as_short8(vload8(0, &t2[c / 2][8 * (c % 2)]));
+        ushort st;
+        intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SA, LDSA(M) * 2, K / 128, LDSA(M) * 2,
+                                                 (int2)(m0, s), &st);
+        const float invl = native_recip(convert_float(as_half(st)));
+        float inv[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int8 ia = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia);
+            const float8 fi = convert_float8(ia);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) acc[j][r] += fi[r] * (sb[j] * inv[r]);
+        }
+    }
+}
+
+inline void pm_gemm_sk(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *X,
+                       __global float *part, volatile __global atomic_uint *flag, uint epoch, int M, int N, int K,
+                       int map) {
+    const int lane = get_sub_group_local_id();
+    const int mbt = (M + 7) / 8, nt = mbt * (N / 64), T = pm_nsg_total(), slot = pm_slot(map), KG = K / 128;
+    const __global uint *b = (const __global uint *)B;
+    const __global ushort *sb = (const __global ushort *)SB;
+    const long W = (long)nt * KG;
+    const int u0 = (int)(W * slot / T), u1 = (int)(W * (slot + 1) / T);
+    for (int u = u0; u < u1;) {
+        const int tile = u / KG, s0 = u % KG, s1 = min(KG, s0 + (u1 - u));
+        const int m0 = (tile % mbt) * 8, n0 = (tile / mbt) * 64;
+        float8 acc[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = 0.0f;
+        pm_sk_acc(Aq, SA, b, sb, M, N, K, m0, n0, s0, s1, acc);
+        u += s1 - s0;
+        if (s0 != 0) {  // a later piece: hand it to the tile's first sub-group
+            __global float *pp = part + (size_t)slot * 512;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) pp[(j * 8 + r) * 16 + lane] = acc[j][r];
+            sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+            if (lane == 0) atomic_store_explicit(flag + slot, epoch, memory_order_release, memory_scope_device);
+            continue;
+        }
+        // first piece: add the later pieces (sub-groups slot+1.. whose range starts inside this tile)
+        for (int k = slot + 1; k < T && (long)W * k / T < (long)(tile + 1) * KG; ++k) {
+            if (lane == 0)
+                while (atomic_load_explicit(flag + k, memory_order_acquire, memory_scope_device) != epoch) {
+                }
+            sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+            const __global float *pp = part + (size_t)k * 512;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc[j][r] += pp[(j * 8 + r) * 16 + lane];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint o[8];
+            intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)X, N * 4, M, N * 4, (int2)(n0 + 16 * j, m0), o);
+            const float8 v = acc[j] + as_float8(vload8(0, o));
+            vstore8(as_uint8(v), 0, o);
+            intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)X, N * 4, M, N * 4, (int2)(n0 + 16 * j, m0), o);
+        }
+    }
+}
+
+// TernOCL int2_int8_gemm_mt's own decomposition: work-groups of wgm x wgn sub-groups (gx fastest), sub-group
+// sg of a work-group at m0 = (gy * wgm + sg / wgn) * tm, n0 = (gx * wgn + sg % wgn) * tn; the persistent
+// work-groups each host NSG / (wgm * wgn) of these, dealt round-robin over the Xe cores
+inline void pm_gemm_wg(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *C,
+                       int accumulate, int M, int N, int K, int cfg, int wgm, int wgn) {
+    const int tm = pm_tm(cfg), tn = pm_tn(cfg), wsz = wgm * wgn, G = get_num_groups(0);
+    const int ngx = N / (tn * wgn), nv = ngx * ((M + tm * wgm - 1) / (tm * wgm));
+    const int sgi = get_sub_group_id() % wsz, vs = get_sub_group_id() / wsz;
+    const __global uint *b = (const __global uint *)B;
+    const __global ushort *sb = (const __global ushort *)SB;
+    for (int v = vs * G + get_group_id(0); v < nv; v += G * (NSG / wsz)) {
+        const int m0 = (v / ngx * wgm + sgi / wgn) * tm, n0 = (v % ngx * wgn + sgi % wgn) * tn;
+        if (m0 < M) pm_tile_cfg(cfg, Aq, SA, b, sb, C, accumulate, M, N, K, m0, n0, 0, K / 128, 0);
+    }
+}
+
+// as pm_gemm_wg, but each persistent work-group takes its next NSG / (wgm * wgn) virtual work-groups from a
+// device counter q (zeroed per launch), like hardware dispatch; qs: 2 ints of SLM (double-buffered next base)
+inline void pm_gemm_wg_dyn(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *C,
+                           int accumulate, int M, int N, int K, int cfg, int wgm, int wgn,
+                           volatile __global atomic_uint *q, __local int *qs) {
+    const int tm = pm_tm(cfg), tn = pm_tn(cfg), wsz = wgm * wgn, nper = NSG / wsz;
+    const int ngx = N / (tn * wgn), nv = ngx * ((M + tm * wgm - 1) / (tm * wgm));
+    const int sgi = get_sub_group_id() % wsz, vs = get_sub_group_id() / wsz;
+    const __global uint *b = (const __global uint *)B;
+    const __global ushort *sb = (const __global ushort *)SB;
+    if (get_local_id(0) == 0) qs[0] = (int)atomic_fetch_add_explicit(q, (uint)nper, memory_order_relaxed, memory_scope_device);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int buf = 0, base = qs[0];
+    while (base < nv) {
+        if (get_local_id(0) == 0)
+            qs[buf ^ 1] = (int)atomic_fetch_add_explicit(q, (uint)nper, memory_order_relaxed, memory_scope_device);
+        const int v = base + vs, m0 = (v / ngx * wgm + sgi / wgn) * tm, n0 = (v % ngx * wgn + sgi % wgn) * tn;
+        if (v < nv && m0 < M) pm_tile_cfg(cfg, Aq, SA, b, sb, C, accumulate, M, N, K, m0, n0, 0, K / 128, 0);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        buf ^= 1;
+        base = qs[buf];
+    }
+}
+
+// zero the stream-K tail tiles of a non-accumulating pm_gemm (all work-items of the grid)
+inline void pm_zero_tail(__global float *C, int M, int N, int cfg) {
+    const int tm = pm_tm(cfg), tn = pm_tn(cfg);
+    const int mbt = (M + tm - 1) / tm, nt = mbt * (N / tn), T = pm_nsg_total(), full = nt / T * T;
+    const int ne = (nt - full) * tm * tn;
+    for (int e = get_global_id(0); e < ne; e += get_global_size(0)) {
+        const int tile = full + e / (tm * tn), r = (e % (tm * tn)) / tn, c = e % tn;
+        const int m = (tile % mbt) * tm + r;
+        if (m < M) C[(size_t)m * N + (tile / mbt) * tn + c] = 0.0f;
+    }
+}
+#endif

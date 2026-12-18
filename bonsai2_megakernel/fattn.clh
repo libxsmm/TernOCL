@@ -1,0 +1,92 @@
+// Causal prefill attention on fp16 DPAS (flash style), shared by the kernel train (fattn.cl) and prefill_mk.
+// One sub-group = 8 queries x 1 q-head x all 256 dims; keys in blocks of 16: S = Q K^T lands with keys on lanes,
+// which is the DPAS A layout of P for O += P V, so no shuffles; online softmax per query row.
+// Q: fp32 [M][24][256] (x 1/16) followed by its fp16 copy, K/V cache: fp16 [pos][4][256], O: fp32 [M][24 * 256] (already / sum).
+#ifndef FATTN_CLH
+#define FATTN_CLH
+#define FATTN_TASKS(M) (((M) + 7) / 8 * N_Q)
+
+// max of x[r] over the 16 lanes for 8 rows in 8 xor-shuffles; returns all 8 row maxima in every lane
+inline float8 fattn_rowmax8(float8 x) {
+    const int lane = get_sub_group_local_id();
+    const bool b3 = lane & 8, b2 = lane & 4, b1 = lane & 2;
+    float y[4], z[2];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) y[c] = fmax(b3 ? x[c + 4] : x[c], sub_group_shuffle_xor(b3 ? x[c] : x[c + 4], 8));
+#pragma unroll
+    for (int c = 0; c < 2; ++c) z[c] = fmax(b2 ? y[c + 2] : y[c], sub_group_shuffle_xor(b2 ? y[c] : y[c + 2], 4));
+    float w = fmax(b1 ? z[1] : z[0], sub_group_shuffle_xor(b1 ? z[0] : z[1], 2));
+    w = fmax(w, sub_group_shuffle_xor(w, 1));
+    // row r = 4 * bit3 + 2 * bit2 + bit1 of the lane: lanes 2r, 2r + 1
+    float8 r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = sub_group_broadcast(w, 2 * i);
+    return r;
+}
+
+inline void fattn_task(const __global float *Q, const __global half *kc, const __global half *vc, __global float *O,
+                       int M, int task) {
+    const int lane = get_sub_group_local_id(), hq = task % N_Q, q0 = ((M + 7) / 8 - 1 - task / N_Q) * 8, g = hq / 6;
+    const int qpitch = N_Q * HEAD_D * 4, kvpitch = N_KV * HEAD_D * 2;
+    const __global half *Qh = (const __global half *)(Q + (size_t)M * N_Q * HEAD_D);
+    float8 acc[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) acc[c] = 0.0f;
+    float8 m = -INFINITY, l = 0.0f;
+    const int kend = min(q0 + 8, M);
+    for (int k0 = 0; k0 < kend; k0 += 32) {  // 2 x 16 keys per step: Q loads and softmax bookkeeping halved
+        float8 s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+        for (int kd = 0; kd < 16; kd += 2) {
+            ushort qt[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)Qh, qpitch / 2, M, qpitch / 2,
+                                                     (int2)(hq * HEAD_D + kd * 16, q0), qt);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint ka[8], kb[8];
+                intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)kc, kvpitch, M, kvpitch,
+                                                                   (int2)(g * HEAD_D / 2 + (kd + h) * 8, k0), ka);
+                intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)kc, kvpitch, M, kvpitch,
+                                                                   (int2)(g * HEAD_D / 2 + (kd + h) * 8, k0 + 16), kb);
+                const short8 qa = as_short8(vload8(0, &qt[8 * h]));
+                s0 = intel_sub_group_f16_f16_matrix_mad_k16(qa, as_int8(vload8(0, ka)), s0);
+                s1 = intel_sub_group_f16_f16_matrix_mad_k16(qa, as_int8(vload8(0, kb)), s1);
+            }
+        }
+        const int key = k0 + lane;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s0[r] = key <= q0 + r ? s0[r] : -INFINITY;
+            s1[r] = key + 16 <= q0 + r ? s1[r] : -INFINITY;
+        }
+        const float8 mn = fmax(m, fattn_rowmax8(fmax(s0, s1)));
+        const float8 p0 = exp(s0 - mn), p1 = exp(s1 - mn);
+        if (sub_group_any(any(mn > m))) {  // rescale only when a row maximum moved
+            const float8 corr = exp(m - mn);
+            l *= corr;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) acc[c] *= corr;
+            m = mn;
+        }
+        l += p0 + p1;
+        const short8 pa0 = as_short8(convert_half8(p0)), pa1 = as_short8(convert_half8(p1));
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            uint vt[16];  // keys k0 .. k0 + 31 x 16 dims, VNNI: dwords 0-7 keys 0-15, 8-15 keys 16-31
+            intel_sub_group_2d_block_read_transform_16b_32r16x1c((__global void *)vc, kvpitch, M, kvpitch,
+                                                                (int2)(g * HEAD_D + c * 16, k0), vt);
+            acc[c] = intel_sub_group_f16_f16_matrix_mad_k16(pa0, as_int8(vload8(0, vt)), acc[c]);
+            acc[c] = intel_sub_group_f16_f16_matrix_mad_k16(pa1, as_int8(vload8(1, vt)), acc[c]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) l[r] = 1.0f / sub_group_reduce_add(l[r]);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        uint o[8];
+        vstore8(as_uint8(acc[c] * l), 0, o);
+        intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)O, VAL_DIM * 4, M, VAL_DIM * 4,
+                                                  (int2)(hq * HEAD_D + c * 16, q0), o);
+    }
+}
+#endif

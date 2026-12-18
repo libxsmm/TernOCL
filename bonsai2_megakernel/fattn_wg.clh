@@ -1,0 +1,122 @@
+// Causal prefill attention, work-group-cooperative (OV sdpa_ocl prefill structure): a team of 16 sub-groups does
+// 32 queries x 1 q-head, 128 keys per step, fp16 DPAS. K.Q (OV orientation): sub-group (kb, qh) computes S^T =
+// K Q^T for 16 keys x 16 queries, K as the A operand (plain 2D read), Q^T B tiles from SLM;
+// softmax: 2 rows per sub-group through SLM; S.V: sub-group = 16 value dims x 32 queries. Each K / V element is read
+// once per QT queries (K once per 16), against once per 8 in fattn_task. Team = FATTN_NT sub-groups, QT = 2 x NT.
+// Q: fp32 [M][24][256] (x 1/16) followed by its fp16 copy; K/V cache fp16 [pos][4][256]; O fp32 [M][24 * 256] (/ sum).
+// SLM per team: FATTN_TEAM_SLM floats (qs 16 KB A-tiles, ss 16 KB scores, ps 8 KB P A-tiles, rs 32 floats).
+#ifndef FATTN_WG_CLH
+#define FATTN_WG_CLH
+#ifndef FATTN_NT
+#define FATTN_NT 32  // sub-groups per team; the query tile is 2 x FATTN_NT
+#endif
+#define FATTN_QT (2 * FATTN_NT)
+#define FATTN_SSP 129  // score row pitch: lane = query stores hit distinct banks
+#define FATTN_TEAM_SLM (FATTN_QT * (128 + FATTN_SSP + 64) + FATTN_QT)
+
+// barrier(): every team of the work-group runs the same number of key steps (same q-tile)
+#ifndef FATTN_ATTR
+#define FATTN_ATTR inline
+#endif
+FATTN_ATTR void fattn_team(const __global float *Q, const __global half *kc, const __global half *vc, __global float *O,
+                       int M, int q0, int hq, int sgt, __local float *slm) {
+    const int lane = get_sub_group_local_id(), g = hq / 6, kvpitch = N_KV * HEAD_D * 2;
+    __local ushort *qs = (__local ushort *)slm;            // Q^T B tiles [2 qh][16 kd][8 dwords][16]
+    __local float *ss = slm + FATTN_QT * 128;                                     // [QT q][SSP]
+    __local ushort *ps = (__local ushort *)(slm + FATTN_QT * (128 + FATTN_SSP));  // [QT / 8 rb][8 ks][8 r][16]
+    __local float *rs = slm + FATTN_QT * (128 + FATTN_SSP + 64);                  // [QT] row rescale / 1 / sum
+    const __global half *Qh = (const __global half *)(Q + (size_t)M * N_Q * HEAD_D);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {  // Q^T -> SLM as DPAS B tiles (VNNI, lane = query): 32 tiles, 2 per sub-group
+        const int id = sgt * 2 + i, qh = id / 16, kd = id % 16;
+        uint qt[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)Qh, N_Q * HEAD_D * 2, M, N_Q * HEAD_D * 2,
+                                                           (int2)((hq * HEAD_D + kd * 16) / 2, q0 + qh * 16), qt);
+        intel_sub_group_block_write8((__local uint *)qs + (qh * 16 + kd) * 128, vload8(0, qt));
+    }
+    float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.0f, 0.0f};
+    float8 acc[4];  // value dims (sgt % 16) * 16 + lane x query rows (sgt / 16) * 32 + rb * 8 + r
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) acc[rb] = 0.0f;
+    const int dv = (sgt % 16) * 16, rq = (sgt / 16) * 4;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int kend = min(q0 + FATTN_QT, M), kb = sgt % 8, qh = sgt / 8;
+    for (int k0 = 0; k0 < kend; k0 += 128) {
+        // keys k0 + kb * 16 + (0..7 | 8..15) x queries q0 + qh * 16 + lane; even / odd dim steps: 4 DPAS chains
+        float8 s[2] = {0.0f, 0.0f}, t[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int kd = 0; kd < 16; kd += 2) {
+            ushort kt[32];
+            intel_sub_group_2d_block_read_16b_16r16x2c((__global void *)kc, kvpitch, M, kvpitch,
+                                                      (int2)(g * HEAD_D + kd * 16, k0 + kb * 16), kt);
+            const int8 qb0 = as_int8(intel_sub_group_block_read8((__local uint *)qs + (qh * 16 + kd) * 128));
+            const int8 qb1 = as_int8(intel_sub_group_block_read8((__local uint *)qs + (qh * 16 + kd + 1) * 128));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                s[j] = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(j, kt)), qb0, s[j]);
+                t[j] = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(2 + j, kt)), qb1, t[j]);
+            }
+        }
+        s[0] += t[0], s[1] += t[1];
+        {
+            const int qrow = qh * 16 + lane;
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int key = k0 + kb * 16 + j * 8 + r;
+                    ss[qrow * FATTN_SSP + kb * 16 + j * 8 + r] = key <= q0 + qrow && key < M ? s[j][r] : -INFINITY;
+                }
+        }
+#if !defined(FATTN_PROBE) || FATTN_PROBE > 1
+        barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {  // rows 2 sgt, 2 sgt + 1
+            const int row = 2 * sgt + i, rb = row / 8, r = row % 8;
+            float sv[8], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sv[j] = ss[row * FATTN_SSP + j * 16 + lane], mx = fmax(mx, sv[j]);
+            const float mn = fmax(mrow[i], sub_group_reduce_max(mx)), corr = exp(mrow[i] - mn);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float p = exp(sv[j] - mn);
+                sum += p;
+                ps[((rb * 8 + j) * 8 + r) * 16 + lane] = as_ushort(convert_half(p));
+            }
+            lrow[i] = lrow[i] * corr + sub_group_reduce_add(sum);
+            mrow[i] = mn;
+            if (lane == 0) rs[row] = corr;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+#if !defined(FATTN_PROBE) || FATTN_PROBE > 2
+#pragma unroll
+        for (int rb = 0; rb < 4; ++rb) acc[rb] *= vload8(rq + rb, rs);
+#pragma unroll
+        for (int ks = 0; ks < 8; ks += 2) {
+            uint vt[16];  // keys k0 + 16 ks .. + 31 x this sub-group's 16 dims, VNNI
+            intel_sub_group_2d_block_read_transform_16b_32r16x1c((__global void *)vc, kvpitch, M, kvpitch,
+                                                                (int2)(g * HEAD_D + dv, k0 + ks * 16), vt);
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int rb = 0; rb < 4; ++rb)
+                    acc[rb] = intel_sub_group_f16_f16_matrix_mad_k16(
+                        as_short8(intel_sub_group_block_read_us8(ps + ((rq + rb) * 8 + ks + h) * 128)), as_int8(vload8(h, vt)), acc[rb]);
+        }
+#endif
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0) rs[2 * sgt] = 1.0f / lrow[0], rs[2 * sgt + 1] = 1.0f / lrow[1];
+    barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+        uint o[8];
+        vstore8(as_uint8(acc[rb] * vload8(rq + rb, rs)), 0, o);
+        intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)O, VAL_DIM * 4, M, VAL_DIM * 4,
+                                                  (int2)(hq * HEAD_D + dv, q0 + (rq + rb) * 8), o);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);  // SLM reused by the team's next task
+}
+#endif

@@ -1,0 +1,86 @@
+// one sub-group tile (8*PMB) x (16*PNB) of C (+)= dequant(Aq) * W over 128-groups [s0, s1); included once per
+// (PMB, PNB, PATOM); PATOM: fp32 atomic adds into C (stream-K pieces of a tile)
+// (TernOCL int2_int8_gemm_mt, QMODE 0: int32 DPAS per 128-group, fp32 rescale, 2D block I/O)
+PM_TILE_ATTR void PM_CAT(PM_CAT(pm_tile_, PMB, PNB), _, PATOM)(const __global char *Aq, const __global ushort *SA, const __global uint *B,
+                                      const __global ushort *SB, __global float *C, int accumulate, int M, int N,
+                                      int K, int m0, int n0, int s0, int s1) {
+    float8 acc[PMB][PNB];
+#pragma unroll
+    for (int i = 0; i < PMB; ++i)
+#pragma unroll
+        for (int j = 0; j < PNB; ++j) acc[i][j] = 0.0f;
+    for (int s = s0; s < s1; ++s) {
+        uint w[PNB][8];
+        float sb[PNB];
+#pragma unroll
+        for (int j = 0; j < PNB; ++j) {
+            intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)B, N * 4, K / 16, N * 4,
+                                                     (int2)(n0 + 16 * j, s * 8), w[j]);
+            ushort t;
+            intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SB, N * 2, K / 128, N * 2,
+                                                     (int2)(n0 + 16 * j, s), &t);
+            sb[j] = convert_float(as_half(t));
+        }
+#pragma unroll
+        for (int i = 0; i < PMB; ++i) {
+            const int mr = m0 + 8 * i;  // rows >= M: zero-filled reads, clipped at the store
+            ushort t2[2][16];
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                intel_sub_group_2d_block_read_16b_8r16x2c((__global void *)Aq, K, M, K, (int2)(s * 64 + 32 * h, mr),
+                                                         t2[h]);
+            short8 aq[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) aq[c] = as_short8(vload8(0, &t2[c / 2][8 * (c % 2)]));
+            ushort st;
+            intel_sub_group_2d_block_read_16b_1r16x1c((__global void *)SA, LDSA(M) * 2, K / 128, LDSA(M) * 2,
+                                                     (int2)(mr, s), &st);
+            const float invl = native_recip(convert_float(as_half(st)));
+            float inv[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) inv[r] = sub_group_broadcast(invl, r);
+#pragma unroll
+            for (int j = 0; j < PNB; ++j) {
+                int8 ia = 0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    ia = intel_sub_group_i8_i2_matrix_mad_k32(aq[c], (int2)(w[j][2 * c], w[j][2 * c + 1]), ia);
+                const float8 fi = convert_float8(ia);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc[i][j][r] += fi[r] * (sb[j] * inv[r]);
+            }
+        }
+    }
+#if PATOM
+    {
+        const int lane = get_sub_group_local_id();
+#pragma unroll
+        for (int i = 0; i < PMB; ++i)
+#pragma unroll
+            for (int j = 0; j < PNB; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    if (m0 + 8 * i + r < M)
+                        atomic_fetch_add_explicit(
+                            (volatile __global atomic_float *)(C + (size_t)(m0 + 8 * i + r) * N + n0 + 16 * j + lane),
+                            acc[i][j][r], memory_order_relaxed, memory_scope_device);
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < PMB; ++i)
+#pragma unroll
+        for (int j = 0; j < PNB; ++j) {
+            float8 v = acc[i][j];
+            if (accumulate) {
+                uint o[8];
+                intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)C, N * 4, M, N * 4,
+                                                         (int2)(n0 + 16 * j, m0 + 8 * i), o);
+                v += as_float8(vload8(0, o));
+            }
+            uint o[8];
+            vstore8(as_uint8(v), 0, o);
+            intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)C, N * 4, M, N * 4,
+                                                      (int2)(n0 + 16 * j, m0 + 8 * i), o);
+        }
+#endif
+}
