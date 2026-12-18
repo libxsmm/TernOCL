@@ -10,6 +10,14 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
+
+
+def _rgb(c, default):
+    """theme (scheme) colors have no rgb: draw them in a default color"""
+    try:
+        return "#" + str(c.rgb)
+    except AttributeError:
+        return default
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
 from pptx.util import Emu
@@ -34,7 +42,7 @@ def font(pt, bold):
 def rgb(fill):
     try:
         if fill.type == 1:
-            return "#" + str(fill.fore_color.rgb)
+            return _rgb(fill.fore_color, "#BBBBBB")
     except Exception:
         pass
     return None
@@ -45,7 +53,7 @@ def para_runs(p):
     for r in p.runs:
         sz = r.font.size.pt if r.font.size else 18
         b = bool(r.font.bold)
-        col = "#" + str(r.font.color.rgb) if r.font.color and r.font.color.type is not None else "#000000"
+        col = _rgb(r.font.color, "#000000") if r.font.color and r.font.color.type is not None else "#000000"
         out.append((r.text, sz, b, col))
     return out
 
@@ -159,7 +167,7 @@ def render(path, outdir):
                 im.paste(pic, (int(x), int(y)))
                 continue
             if sh.shape_type == MSO_SHAPE_TYPE.LINE or hasattr(sh, "begin_x"):
-                col = "#" + str(sh.line.color.rgb) if sh.line.color and sh.line.color.type else "#888888"
+                col = _rgb(sh.line.color, "#888888") if sh.line.color and sh.line.color.type else "#888888"
                 bx, by = sh.begin_x / EMU * PX, sh.begin_y / EMU * PX
                 ex, ey = sh.end_x / EMU * PX, sh.end_y / EMU * PX
                 d.line([(bx, by), (ex, ey)], fill=col, width=max(1, int((sh.line.width or 12700) / 12700 * PX / 72)))
@@ -204,7 +212,7 @@ def render(path, outdir):
                 lc = None
                 try:
                     if sh.line.fill.type == 1:
-                        lc = "#" + str(sh.line.color.rgb)
+                        lc = _rgb(sh.line.color, "#888888")
                 except Exception:
                     pass
                 if rounded:
