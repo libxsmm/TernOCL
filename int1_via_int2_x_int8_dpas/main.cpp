@@ -222,7 +222,7 @@ static void run(RunConfig cfg) {
             + " -DWG_M=" + std::to_string(cfg.wg_m) + " -DWG_N=" + std::to_string(cfg.wg_n)
             + (mt ? " -cl-intel-256-GRF-per-thread" : "") + cfg.epi.opts() + " -I "
             + cfg.cl_path.substr(0, cfg.cl_path.find_last_of('/') + 1) + ". " + cfg.extra_opts;
-    err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
+    err = clBuildProgram(prog, 1, &dev, (opts + cl_env_opts()).c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS || cfg.print_build_log) {
         size_t len = 0;
         clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len);

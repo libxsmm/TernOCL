@@ -50,6 +50,59 @@ typedef ushort dt;  // raw DT bits
 
 #include "epilogue.clh"
 
+// -DSFC: the work-groups of an ngx x ny tile grid take their C tiles along a generalized Hilbert curve
+// (gilbert, J. Cerveny; as in libxsmm/sfc_ca_gemm) in dispatch order (linear id gy * ngx + gx), so the work-groups
+// in flight cover a compact 2D patch of C and share A rows and B columns in the cache.
+// SFC_AT(ny): ny = tile rows that exist (MoE: live tiles; the launch is sized for the worst case and the extra
+// groups exit before it). SFC_GX / SFC_GY: the work-group's tile column / row.
+#ifdef SFC
+inline int2 sfc_d2xy(int idx, int w, int h) {  // gilbert_d2xy, its tail recursion as a loop
+    int x = 0, y = 0, cur = 0, ax = w >= h ? w : 0, ay = w >= h ? 0 : h, bx = w >= h ? 0 : w, by = w >= h ? h : 0;
+    for (;;) {
+        const int W = abs(ax + ay), H = abs(bx + by);
+        const int dax = (ax > 0) - (ax < 0), day = (ay > 0) - (ay < 0), dbx = (bx > 0) - (bx < 0), dby = (by > 0) - (by < 0);
+        if (H == 1) return (int2)(x + dax * (idx - cur), y + day * (idx - cur));
+        if (W == 1) return (int2)(x + dbx * (idx - cur), y + dby * (idx - cur));
+        int ax2 = ax >> 1, ay2 = ay >> 1, bx2 = bx >> 1, by2 = by >> 1;
+        if (2 * W > 3 * H) {  // long case: two halves along a
+            if ((abs(ax2 + ay2) & 1) && W > 2) ax2 += dax, ay2 += day;
+            const int n1 = abs((ax2 + ay2) * (bx + by));
+            if (idx < cur + n1) {
+                ax = ax2, ay = ay2;
+            } else {
+                cur += n1, x += ax2, y += ay2, ax -= ax2, ay -= ay2;
+            }
+            continue;
+        }
+        if ((abs(bx2 + by2) & 1) && H > 2) bx2 += dbx, by2 += dby;
+        const int n1 = abs((bx2 + by2) * (ax2 + ay2));  // standard case: up, across, down
+        if (idx < cur + n1) {
+            const int tx = bx2, ty = by2;
+            bx = ax2, by = ay2, ax = tx, ay = ty;
+            continue;
+        }
+        cur += n1;
+        const int n2 = abs((ax + ay) * ((bx - bx2) + (by - by2)));
+        if (idx < cur + n2) {
+            x += bx2, y += by2, bx -= bx2, by -= by2;
+            continue;
+        }
+        cur += n2;
+        x += (ax - dax) + (bx2 - dbx), y += (ay - day) + (by2 - dby);
+        const int nax = -bx2, nay = -by2, nbx = -(ax - ax2), nby = -(ay - ay2);
+        ax = nax, ay = nay, bx = nbx, by = nby;
+    }
+}
+#define SFC_AT(ny) const int2 sfc_g = sfc_d2xy((int)(get_group_id(1) * get_num_groups(0) + get_group_id(0)), \
+                                               (int)get_num_groups(0), (ny))
+#define SFC_GX sfc_g.x
+#define SFC_GY sfc_g.y
+#else
+#define SFC_AT(ny)
+#define SFC_GX ((int)get_group_id(0))
+#define SFC_GY ((int)get_group_id(1))
+#endif
+
 // -DFP8S: SB is E4M3 in the step-pair layout of common/e4m3.clh, converted to fp32 per column and step
 #ifdef FP8S
 #include "e4m3.clh"
@@ -325,8 +378,9 @@ __kernel void int2_int8_gemm_mt(const __global dt *A, const __global char *Aq,
         const __global dt *SA, const __global uint *B,
         const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
     const int sg = get_sub_group_id();
-    const int m0 = (get_group_id(1) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    SFC_AT((int)get_num_groups(1));
+    const int m0 = (SFC_GY * WG_M + sg / WG_N) * MT_M;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;
 
     float8 acc[MB][NB];
     for (int i = 0; i < MB; ++i)

@@ -52,8 +52,10 @@ __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void bitcos_pmoe_gemm_i8(const __global int *meta, const __global char *Aq_all, const __global dt *SA,
         const __global uint *B2, const __global uchar *S_all, __global ct *C_all, const __global dt *Other_all,
         int G, int N, int K, int e0, int e1) {
-    const int tile = meta[NUM_EXPERTS + 1 + e0] + get_group_id(1);
-    if (tile >= meta[NUM_EXPERTS + 1 + e1]) return;
+    const int t0 = meta[NUM_EXPERTS + 1 + e0], nt = meta[NUM_EXPERTS + 1 + e1] - t0;
+    if ((int)get_group_id(1) >= nt) return;
+    SFC_AT(nt);
+    const int tile = t0 + SFC_GY;
     int lo = e0, hi = e1 - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) / 2;
@@ -73,7 +75,7 @@ __kernel void bitcos_pmoe_gemm_i8(const __global int *meta, const __global char 
     // from here on, int2_moe_gemm_mt_i8 (QMODE 0) with E4M3 scales
     const int sg = get_sub_group_id();
     const int m0 = ((tile - meta[NUM_EXPERTS + 1 + e]) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;
 
     float8 acc[MB][NB];
     for (int i = 0; i < MB; ++i)

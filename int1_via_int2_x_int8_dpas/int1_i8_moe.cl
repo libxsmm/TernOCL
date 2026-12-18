@@ -70,8 +70,9 @@ __attribute__((reqd_work_group_size(16 * WG_N * WG_M, 1, 1)))
 __kernel void int1_i8_moe_gate_up(const __global int *meta, const __global char *Xsq, const __global dt *SA,
         const __global uint *Bg_all, const __global uchar *Sg_all, const __global uint *Bu_all,
         const __global uchar *Su_all, __global dt *H_all, int G, int N, int K) {
-    const int tile = get_group_id(1);
-    if (tile >= meta[2 * NUM_EXPERTS + 1]) return;
+    if ((int)get_group_id(1) >= meta[2 * NUM_EXPERTS + 1]) return;
+    SFC_AT(meta[2 * NUM_EXPERTS + 1]);
+    const int tile = SFC_GY;
     int lo = 0, hi = NUM_EXPERTS - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) / 2;
@@ -87,7 +88,7 @@ __kernel void int1_i8_moe_gate_up(const __global int *meta, const __global char 
     const __global char *Aq = Xsq + (size_t)row0 * K;
     const int sg = get_sub_group_id();
     const int m0 = ((tile - meta[NUM_EXPERTS + 1 + e]) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;
 
     float8 ag[MB][NB], au[MB][NB];
     for (int i = 0; i < MB; ++i)

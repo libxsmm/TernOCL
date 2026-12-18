@@ -263,8 +263,9 @@ __kernel void bitcos_moe_gemm_mt_i8(const __global int *meta, const __global dt 
         const __global dt *SB_all, __global ct *C_all, const __global dt *Other_all, int G, int N, int K) {
     __local uchar lut[256];
     build_lut8(lut);  // has a barrier: before the work-group's early exit
-    const int tile = get_group_id(1);
-    if (tile >= meta[2 * NUM_EXPERTS + 1]) return;
+    if ((int)get_group_id(1) >= meta[2 * NUM_EXPERTS + 1]) return;
+    SFC_AT(meta[2 * NUM_EXPERTS + 1]);
+    const int tile = SFC_GY;
     int lo = 0, hi = NUM_EXPERTS - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) / 2;
@@ -285,7 +286,7 @@ __kernel void bitcos_moe_gemm_mt_i8(const __global int *meta, const __global dt 
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
     const int m0 = ((tile - meta[NUM_EXPERTS + 1 + e]) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;
     const size_t bw = (size_t)(K / 32) * N;
     const __global uint *signs = B + bw + N;
 #ifdef SLMB
@@ -295,7 +296,7 @@ __kernel void bitcos_moe_gemm_mt_i8(const __global int *meta, const __global dt 
 #error "SLMB: one decoded block per sub-group needs WG_M >= MT_N / 16"
 #endif
     __local uint wsl[2][WG_N * NB][8 * 16];
-    const int own = sg, nown = get_group_id(0) * WG_N * MT_N + 16 * own;
+    const int own = sg, nown = SFC_GX * WG_N * MT_N + 16 * own;
     const bool owner = own < WG_N * NB;
     uint offo = owner && nown < N ? B[bw + nown + lane] : 0u, ranko = 0u;
 #else

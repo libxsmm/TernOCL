@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
         const std::string opts = "-cl-std=CL3.0 -I " + dir + " -DTOPK=" + std::to_string(TOPK) + " -DNUM_EXPERTS=" +
                                  std::to_string(E) + tile.opts() + extra +
                                  (int8 ? " -DQMODE=" + std::to_string(qmode) + (qmode == 0 ? " -DWRITE_Q" : "") : "");
-        err = clBuildProgram(prog, 1, &dev, opts.c_str(), nullptr, nullptr);
+        err = clBuildProgram(prog, 1, &dev, (opts + cl_env_opts()).c_str(), nullptr, nullptr);
         if (err != CL_SUCCESS) {
             size_t len = 0;
             clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len);

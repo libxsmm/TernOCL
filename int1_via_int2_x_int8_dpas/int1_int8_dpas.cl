@@ -114,8 +114,9 @@ __kernel void int1_int8_gemm_mt(const __global dt *A, const __global char *Aq,
         const __global dt *SA, const __global uint *B,
         const __global sbt *SB, __global ct *C, EPI_ARGS, int M, int N, int K) {
     const int sg = get_sub_group_id();
-    const int m0 = (get_group_id(1) * WG_M + sg / WG_N) * MT_M;
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;
+    SFC_AT((int)get_num_groups(1));
+    const int m0 = (SFC_GY * WG_M + sg / WG_N) * MT_M;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;
 
     float8 acc[MB][NB];
     for (int i = 0; i < MB; ++i)

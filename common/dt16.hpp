@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -46,3 +47,9 @@ inline dt16 fromf(float f) {
 // harness (ulp_tol=32, abs_tol=16) since bf16 keeps 8 mantissa bits.
 inline double dt_abs_tol() { return dt_is_bf16() ? 16.0 : 8.0; }
 inline uint32_t dt_ulp_tol() { return dt_is_bf16() ? 32u : 64u; }
+
+// extra OpenCL build options for every kernel build of a driver, e.g. TERNOCL_CL_OPTS=-DSFC
+inline std::string cl_env_opts() {
+    const char *x = std::getenv("TERNOCL_CL_OPTS");
+    return x ? std::string(" ") + x : std::string();
+}

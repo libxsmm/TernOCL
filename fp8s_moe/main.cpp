@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
         cl_program prog = clCreateProgramWithSource(ctx, 1, &p, nullptr, &err);
         CL_CHECK(err);
         const std::string o = "-cl-std=CL3.0 -I " + dir + " -DSIGN_IL -DTOPK=" + std::to_string(TOPK) + " " + opts + (gu_pc ? " -DSHL" : "") + " " + cl_xopts;
-        err = clBuildProgram(prog, 1, &dev, o.c_str(), nullptr, nullptr);
+        err = clBuildProgram(prog, 1, &dev, (o + cl_env_opts()).c_str(), nullptr, nullptr);
         if (err != CL_SUCCESS) {
             size_t len = 0;
             clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len);
@@ -442,6 +442,12 @@ int main(int argc, char **argv) {
         for (cl_mem x : m) CL_CHECK(clSetKernelArg(k, i++, sizeof(cl_mem), &x));
         for (int x : v) CL_CHECK(clSetKernelArg(k, i++, sizeof(int), &x));
     };
+    // the route kernel's own limit: 512 in a 256-GRF program on Xe2 (LNL), the device's 1024 on Xe3
+    auto route_wg = [&](cl_kernel k) {
+        size_t w = 0;
+        CL_CHECK(clGetKernelWorkGroupInfo(k, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof w, &w, nullptr));
+        return std::min<size_t>(1024, std::min(w, max_wg));
+    };
     std::vector<std::string> *lab = nullptr;  // label of every timed launch (set by the timing loop)
     auto enq = [&](cl_kernel k, std::vector<size_t> g, std::vector<size_t> l, std::vector<cl_event> *ev,
                    const char *name) {
@@ -452,7 +458,7 @@ int main(int argc, char **argv) {
     };
     auto run = [&](const Route &r, std::vector<cl_event> *ev) {
         if (wg || i8wg) {
-            const size_t rwg = std::min<size_t>(1024, max_wg);
+            const size_t rwg = route_wg(k_route);
             auto grid = [&](int N, const int *t) {
                 const size_t rpt = (size_t)t[0] * t[2], tiles = (G + rpt - 1) / rpt + E;
                 return std::vector<size_t>{(size_t)((N + t[1] * t[3] - 1) / (t[1] * t[3])) * 16 * t[2] * t[3], tiles};
@@ -499,7 +505,7 @@ int main(int argc, char **argv) {
             return;
         }
         if (pnl) {
-            const size_t rwg = std::min<size_t>(1024, max_wg), rpt = (size_t)tgu[0] * tgu[2];
+            const size_t rwg = route_wg(k_route), rpt = (size_t)tgu[0] * tgu[2];
             const size_t gtiles = (G + rpt - 1) / rpt + panel;
             set(k_route, {r.d_ids, d_meta, d_perm, d_inv}, {G});
             enq(k_route, {rwg}, {rwg}, ev, "route");
@@ -556,7 +562,7 @@ int main(int argc, char **argv) {
         auto grid = [&](int N, const int *t) {
             return std::vector<size_t>{(size_t)((N + t[1] * t[3] - 1) / (t[1] * t[3])) * 16 * t[2] * t[3], tiles};
         };
-        const size_t rwg = std::min<size_t>(1024, max_wg);
+        const size_t rwg = route_wg(k_route);
         set(k_route, {r.d_ids, d_meta, d_perm, d_inv}, {G});
         enq(k_route, {rwg}, {rwg}, ev, "route");
         set(k_gather, {dX, d_perm, dXs}, {H});

@@ -41,16 +41,17 @@ inline int bc8_expert(const __global int *meta, int tile) {
 }
 
 #define BC8_TILE                                                                       \
-    const int tile = get_group_id(1);                                                  \
-    if (tile >= meta[2 * NUM_EXPERTS + 1]) return;                                     \
+    if ((int)get_group_id(1) >= meta[2 * NUM_EXPERTS + 1]) return;                     \
+    SFC_AT(meta[2 * NUM_EXPERTS + 1]);                                                 \
+    const int tile = SFC_GY;                                                           \
     const int e = bc8_expert(meta, tile);                                              \
     const int row0 = meta[e];                                                          \
     const int M = meta[e + 1] - row0;                                                  \
     const int sg = get_sub_group_id();                                                 \
     const int lane = get_sub_group_local_id();                                         \
     const int m0 = ((tile - meta[NUM_EXPERTS + 1 + e]) * WG_M + sg / WG_N) * MT_M;     \
-    const int n0 = (get_group_id(0) * WG_N + sg % WG_N) * MT_N;                        \
-    const int nwg = get_group_id(0) * WG_N * MT_N;
+    const int n0 = (SFC_GX * WG_N + sg % WG_N) * MT_N;                                 \
+    const int nwg = SFC_GX * WG_N * MT_N;
 
 // decode one unit (16 columns n.., 128-K step k) into dst
 inline void bc8_decode(__local const uchar *lut, __local uint *dst, const __global uint *B, int N, int K, int n, int k,
