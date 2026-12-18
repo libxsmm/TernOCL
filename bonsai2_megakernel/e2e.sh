@@ -2,9 +2,9 @@
 # Megakernel end-to-end test on the B70: tokenize, OV reference (once), engine, compare.
 set -o pipefail
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-source $W/genai.sh >/dev/null
-export MK_DIR=${MK_DIR:-$W/mk}
-export TERNOCL=${TERNOCL:-$W/openvino/src/plugins/intel_gpu/thirdparty/TernOCL/int2_fp16_upcvt}
+source ${GENAI_SH:-$W/genai.sh} >/dev/null
+export MK_DIR=${MK_DIR:-$(cd "$(dirname "$0")" && pwd)}
+export TERNOCL=${TERNOCL:-$MK_DIR/../int2_fp16_upcvt}
 cd $MK_DIR
 N=${N:-64}
 mkdir -p out

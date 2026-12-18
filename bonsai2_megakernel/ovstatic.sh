@@ -2,7 +2,7 @@
 # OV GenAI decode on the B70: wall vs GPU-busy per token (headroom for a static/replayed decode graph), plus
 # the queue / record-replay knobs this OCL build accepts
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-set --; source $W/genai.sh >/dev/null
+set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null
 source /swtools/intel-gpu/latest/intel_gpu_vars.sh >/dev/null 2>&1
 cd $W/mk; mkdir -p out/ovs; rm -rf out/ovs/*
 cat > out/ovs/dec.py <<'EOF'

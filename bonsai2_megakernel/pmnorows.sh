@@ -1,9 +1,9 @@
 #!/bin/bash
 # GEMM-only prefill megakernel (row phases compiled out) vs the full megakernel vs the train's GEMM kernels
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-ARGS=("$@"); set --; source $W/genai.sh >/dev/null; set -- "${ARGS[@]}"
+ARGS=("$@"); set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null; set -- "${ARGS[@]}"
 source /swtools/intel-gpu/latest/intel_gpu_vars.sh >/dev/null 2>&1
-export MK_DIR=${MK_DIR:-$W/mk} TERNOCL=${TERNOCL:-$W/openvino/src/plugins/intel_gpu/thirdparty/TernOCL/int2_fp16_upcvt}
+export MK_DIR=${MK_DIR:-$(cd "$(dirname "$0")" && pwd)}; export TERNOCL=${TERNOCL:-$MK_DIR/../int2_fp16_upcvt}
 cd $MK_DIR; cat bonsai_head.cl bonsai_body.cl > bonsai.cl
 G=$W/bonsai2-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf
 gemms='pfts\] (A|G) (w1|ab\+w1|wo|gu|down) |sum|prefill'

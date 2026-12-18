@@ -1,7 +1,7 @@
 #!/bin/bash
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-ARGS=("$@"); set --; source $W/genai.sh >/dev/null; set -- "${ARGS[@]}"
-export MK_DIR=${MK_DIR:-$W/mk} TERNOCL=${TERNOCL:-$W/openvino/src/plugins/intel_gpu/thirdparty/TernOCL/int2_fp16_upcvt}
+ARGS=("$@"); set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null; set -- "${ARGS[@]}"
+export MK_DIR=${MK_DIR:-$(cd "$(dirname "$0")" && pwd)}; export TERNOCL=${TERNOCL:-$MK_DIR/../int2_fp16_upcvt}
 cd $MK_DIR
 for v in a b; do
   cat bonsai_head.cl bonsai_bisect_$v.cl > bonsai.cl

@@ -1,8 +1,8 @@
 #!/bin/bash
 # decode: 128 tokens after 60 .. 8192 prompt tokens; tokens vs OV int8 (out/ov128_N.txt); phase profile at the longest
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-ARGS=("$@"); set --; source $W/genai.sh >/dev/null; set -- "${ARGS[@]}"
-export MK_DIR=${MK_DIR:-$W/mk} TERNOCL=${TERNOCL:-$W/openvino/src/plugins/intel_gpu/thirdparty/TernOCL/int2_fp16_upcvt}
+ARGS=("$@"); set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null; set -- "${ARGS[@]}"
+export MK_DIR=${MK_DIR:-$(cd "$(dirname "$0")" && pwd)}; export TERNOCL=${TERNOCL:-$MK_DIR/../int2_fp16_upcvt}
 cd $MK_DIR; cat bonsai_head.cl bonsai_body.cl > bonsai.cl
 G=$W/bonsai2-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf
 for n in ${NS:-60 1024 2048 4096 8192}; do

@@ -34,6 +34,38 @@ Model: `Ternary-Bonsai-2-27B-PQ2_0.gguf`, GGUF arch `qwen35`. It has 48 Gated-De
 
 ## BKM: install, build, run
 
+### Quick start: one script, from an empty directory
+
+```bash
+git clone -b feature_bonsai2_megakernel https://github.com/libxsmm/TernOCL.git && cd TernOCL/bonsai2_megakernel
+export WORK=$HOME/bonsai2_mk            # OV + GenAI build, venv, model and outputs go here (~45 GB)
+./setup_and_run.sh deps ov model build  # tools check, OV + GenAI master build (~25 min on 100+ cores), 7.2 GB model, engine
+./setup_and_run.sh run                  # on a B70: 60-token chat prompt, 256 tokens, compare with OV greedy -> 256/256
+NS="60 1024 2048 4096 8192" ./setup_and_run.sh bench   # prefill + decode vs OV int8 prefill, tokens vs OV
+```
+
+* On the PCL cluster, run `run` and `bench` on a B70 node:
+  `srun -p b70 -w pcl-zen4 -n1 --exclusive -t 60 ./setup_and_run.sh run bench`.
+* Each stage skips work that is already done. The script header lists every option (`WORK`, `GPU_VARS`,
+  `JOBS`, `NS`, `ZE_AFFINITY_MASK`).
+* Dependencies:
+  * Linux with an Intel Xe2 GPU (tested on Arc Pro B70 = BMG-G31, 32 Xe cores).
+  * Intel compute-runtime with OpenCL + IGC (tested 26.44); `ocloc` for the spill check.
+  * The OpenCL ICD loader (`ocl-icd`).
+  * GCC with C++17 + OpenMP (tested 14.3), CMake >= 3.26, Ninja, git, Python >= 3.11 (tested 3.12).
+* The kernels come from this TernOCL checkout (`../int2_fp16_upcvt`, `../int2_via_int2_x_int8_dpas`, `../common`).
+  OpenVINO + GenAI are needed only for the tokenizer, the reference output and the OpenVINO baseline.
+* BKMs the script applies:
+  * Source the GPU runtime vars (`/swtools/intel-gpu/latest/intel_gpu_vars.sh`).
+  * Clear `$@` before OV's `setupvars.sh`.
+  * Keep `huggingface_hub < 2` and remove pip's OpenVINO wheels from the venv.
+  * Check that the decode kernel doesn't spill.
+  * Use warm prefill timing.
+  * Enable OV int8 prefill with `OV_GPU_TERNOCL_INT2_INT8_PREFILL=1`, and vary the prompt per OV run (prefix cache).
+  * Size `MK_PF_MAX` / `MK_MAXPOS` to the prompt.
+
+The sections below are the manual steps the script automates.
+
 ### 1. OpenVINO + GenAI (the reference, the tokenizer, and the TernOCL sources)
 
 Follow OpenVINO's `src/plugins/intel_gpu/docs/ternocl_int2_bonsai2_from_scratch.md`; a copy of the

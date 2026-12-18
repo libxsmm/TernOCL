@@ -1,7 +1,7 @@
 #!/bin/bash
 # OV TTFT on the same 60-token prompt, fp16 and int8 TernOCL prefill; int8 tokens vs fp16 reference
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-set --; source $W/genai.sh >/dev/null
+set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null
 cd $W/mk
 python run.py ttft --ids out/ids.txt --n 64 --out out/ov_fp16_64.txt 2>&1 | grep -E "OV|rror"
 python run.py ttft --ids out/ids.txt --n 64 --int8 --out out/ov_int8_64.txt 2>&1 | grep -E "OV|rror"

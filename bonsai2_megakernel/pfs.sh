@@ -1,8 +1,8 @@
 #!/bin/bash
 # pfs.sh "ENV=.. ENV=.." ... : prefill time + pf_gemm device time per config
 W=${WORK:-/data/nfs_home/egeorgan/bonsai2_b70}
-ARGS=("$@"); set --; source $W/genai.sh >/dev/null; set -- "${ARGS[@]}"
-export MK_DIR=${MK_DIR:-$W/mk} TERNOCL=${TERNOCL:-$W/openvino/src/plugins/intel_gpu/thirdparty/TernOCL/int2_fp16_upcvt}
+ARGS=("$@"); set --; source ${GENAI_SH:-$W/genai.sh} >/dev/null; set -- "${ARGS[@]}"
+export MK_DIR=${MK_DIR:-$(cd "$(dirname "$0")" && pwd)}; export TERNOCL=${TERNOCL:-$MK_DIR/../int2_fp16_upcvt}
 cd $MK_DIR; cat bonsai_head.cl bonsai_body.cl > bonsai.cl
 for c in "$@"; do
   rm -rf out/ut; mkdir -p out/ut
