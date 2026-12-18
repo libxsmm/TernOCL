@@ -537,8 +537,8 @@ struct Engine {
     bool pm_fattn_l = !getenv("MK_PF_OLDATTN"), pm_fattn_s = getenv("MK_PF_FATTN_SHORT") != nullptr;  // DPAS attention
     cl_program pm_prog{};
     int pm_wg = 512;  // prefill_mk work-group size: 512 at 256 GRF, 1024 at 128 GRF
-    void *pm_ctr{}, *pPm{}, *pm_ts{};
-    int pm_dyn = 0;
+    void *pm_ctr{}, *pPm{}, *pm_ts{}, *pm_sfcbuf{};
+    int pm_dyn = 0, pm_sfc = 0, pm_sfc_m = -1;
     static constexpr size_t PM_CTR_BYTES = (64 + 1024) * 4;
     int pf_gnb = 1, pf_gmb = 4, pf_grf = 256, pf_minsg = 2048;
     cl_program pprog{}, pprog256{};
@@ -693,6 +693,10 @@ struct Engine {
             // robin, like hardware dispatch (8192 tok: 3611 -> 3408 ms, gate_up work-group spread 124 -> 3 ms)
             pm_dyn = getenv("MK_PF_DYN") ? atoi(getenv("MK_PF_DYN")) : 1;
             if (pm_dyn) o += " -DPM_DYN";
+            // with the queue: hand out the virtual work-groups along a generalized Hilbert curve over the C blocks, so
+            // the tiles in flight form a compact 2D patch that reuses A and B in L2 (8K: 3414 -> 3234 ms)
+            pm_sfc = pm_dyn ? (getenv("MK_PF_SFC") ? atoi(getenv("MK_PF_SFC")) : 1) : 0;
+            if (pm_sfc) o += " -DPM_SFC";
             // long prompts: row phases as subroutines keep the GEMM loops' codegen clean (2048 tok: GEMMs 549 -> 495 ms)
             if (!getenv("MK_PF_ROWINLINE_L") && o.find("PM_ROW_NOINLINE") == std::string::npos) o += " -DPM_ROW_NOINLINE";
             // the grid-barrier timestamp stores also speed up the long-prompt kernel (2048 tok: 817 -> 799 ms)
@@ -718,6 +722,7 @@ struct Engine {
             pm_ctr = zalloc(PM_CTR_BYTES);
             P.ctr = (u64_t)pm_ctr;
             pm_ts = zalloc((size_t)1001 * 64 * 8), P.ts = (u64_t)pm_ts;
+            pm_sfcbuf = zalloc((size_t)5 * PM_SFC_STRIDE * 4), P.sfc = (u64_t)pm_sfcbuf;
             for (int l = 0; l < N_LAYERS; ++l) {
                 const layer_t &L = M.L[l];
                 pm_layer_t &Q = P.L[l];
@@ -809,11 +814,61 @@ struct Engine {
             accumulate);
         if (KS > 1) run(k_reduce, ((size_t)m * w.N + 255) / 256 * 256, 256, pPart, KS, m * w.N, out, accumulate);
     }
+    // generalized Hilbert curve (gilbert, J. Cerveny; as in libxsmm/sfc_ca_gemm sfc_utils.h): appends y << 16 | x
+    static void gilbert(std::vector<uint32_t> &o, int x, int y, int ax, int ay, int bx, int by) {
+        auto sg = [](int v) { return (v > 0) - (v < 0); };
+        const int w = std::abs(ax + ay), h = std::abs(bx + by), dax = sg(ax), day = sg(ay), dbx = sg(bx), dby = sg(by);
+        if (h == 1 || w == 1) {
+            const int n = h == 1 ? w : h, dx = h == 1 ? dax : dbx, dy = h == 1 ? day : dby;
+            for (int i = 0; i < n; ++i, x += dx, y += dy) o.push_back((uint32_t)y << 16 | (uint32_t)x);
+            return;
+        }
+        int ax2 = ax >> 1, ay2 = ay >> 1, bx2 = bx >> 1, by2 = by >> 1;
+        const int w2 = std::abs(ax2 + ay2), h2 = std::abs(bx2 + by2);
+        if (2 * w > 3 * h) {
+            if ((w2 & 1) && w > 2) ax2 += dax, ay2 += day;
+            gilbert(o, x, y, ax2, ay2, bx, by);
+            gilbert(o, x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by);
+            return;
+        }
+        if ((h2 & 1) && h > 2) bx2 += dbx, by2 += dby;
+        gilbert(o, x, y, bx2, by2, ax2, ay2);
+        gilbert(o, x + bx2, y + by2, ax, ay, bx - bx2, by - by2);
+        gilbert(o, x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby), -bx2, -by2, -(ax - ax2), -(ay - ay2));
+    }
+    // PM_SFC tables of the long-prompt kernel: per GEMM, its virtual work-groups (ngx n-blocks x mby m-blocks) in curve order
+    void upload_sfc(int m) {
+        const int NS[5] = {16384, E_DIM, 2 * FF_DIM, E_DIM, N_Q * 512 + 2 * N_KV * HEAD_D};
+        const int sfc_mask = getenv("MK_PF_SFC_MASK") ? (int)strtol(getenv("MK_PF_SFC_MASK"), nullptr, 16) : 0x1f;
+        std::vector<uint32_t> all((size_t)5 * PM_SFC_STRIDE, 0);
+        for (int i = 0; i < 5; ++i) {
+            const int cfg = (pf_gcfg_l >> (6 * i)) & 7, w = pf_wgcfg_l >> (5 * i);
+            const int tm = cfg == 0 || cfg == 2 || cfg == 7 ? 32 : cfg == 3 || cfg == 5 || cfg == 6 ? 16 : 8;
+            const int tn = cfg == 1 ? 128 : cfg == 4 || cfg >= 6 ? 64 : cfg == 2 || cfg == 3 ? 32 : 16;
+            const int wgm = 1 << (w & 7), wgn = 1 << (w >> 3 & 3);
+            const int ngx = NS[i] / (tn * wgn), mby = (m + tm * wgm - 1) / (tm * wgm);
+            std::vector<uint32_t> o;
+            o.reserve((size_t)ngx * mby);
+            if (!((sfc_mask >> i) & 1))  // this GEMM keeps the row-major (hardware dispatch) order
+                for (int y = 0; y < mby; ++y)
+                    for (int x = 0; x < ngx; ++x) o.push_back((uint32_t)y << 16 | (uint32_t)x);
+            else if (ngx >= mby) gilbert(o, 0, 0, ngx, 0, 0, mby);
+            else gilbert(o, 0, 0, 0, mby, ngx, 0);
+            if ((long)o.size() != (long)ngx * mby || o.size() > PM_SFC_STRIDE) {
+                fprintf(stderr, "[bonsai] PM_SFC table %d: %zu entries for %dx%d\n", i, o.size(), ngx, mby);
+                exit(1);
+            }
+            std::copy(o.begin(), o.end(), all.begin() + (size_t)i * PM_SFC_STRIDE);
+        }
+        cl.h2d(pm_sfcbuf, all.data(), all.size() * 4);
+        pm_sfc_m = m;
+    }
     // prompt tokens 0..m-1 at positions 0..m-1 (fresh context)
     void prefill(const uint32_t *toks, int m) {
         if (k_pm) {
             cl_kernel k = m <= 512 && k_pm_s ? k_pm_s : k_pm;
             cl.h2d(pToks, toks, m * 4);
+            if (k == k_pm && pm_sfc && m != pm_sfc_m) upload_sfc(m);
             cl.zero(pm_ctr, k == k_pm && pm_dyn ? PM_CTR_BYTES : 4);
             CLCHK(cl.setptr(k, 0, Md));
             CLCHK(cl.setptr(k, 1, pPm));

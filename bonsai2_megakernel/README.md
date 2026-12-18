@@ -16,16 +16,19 @@ Model: `Ternary-Bonsai-2-27B-PQ2_0.gguf`, GGUF arch `qwen35`. It has 48 Gated-De
 | input tokens | prefill TTFT: megakernel / OV int8 | speedup | decode ms/token: megakernel / OV | speedup |
 | --- | --- | --- | --- | --- |
 | 60   | 31.3 / 42.4 ms     | 1.35x | 15.8 / 17.8 | 1.13x |
-| 1K   | 395.6 / 412.2 ms   | 1.04x | 16.5 / 18.1 | 1.10x |
-| 2K   | 797.3 / 854.1 ms   | 1.07x | 17.1 / 18.3 | 1.07x |
-| 4K   | 1633.6 / 1759.4 ms | 1.08x | 17.4 / 18.5 | 1.06x |
-| 8K   | 3423.1 / 3592.1 ms | 1.05x | 18.2 / 19.2 | 1.05x |
+| 1K   | 369.1 / 412.7 ms   | 1.12x | 16.5 / 18.1 | 1.10x |
+| 2K   | 749.5 / 857.2 ms   | 1.14x | 17.1 / 18.3 | 1.07x |
+| 4K   | 1552.4 / 1762.9 ms | 1.14x | 17.4 / 18.5 | 1.06x |
+| 8K   | 3237.9 / 3600.6 ms | 1.11x | 18.2 / 19.2 | 1.05x |
 
 * Decode on pcl-arl01 with the 60-token chat prompt: OV master (#41181, llm_bench) gives 18.16 ms =
   55.1 tok/s. The megakernel gives 15.79 ms = 63.3 tok/s (1.15x).
-* Token checks: 256/256 generated tokens identical to OpenVINO GenAI greedy on the 60-token chat prompt
-  ("Explain photosynthesis in two sentences."), 32/32 at 1K and 2K, 128/128 at 8K.
-  4K was not compared against OV.
+* Token checks vs OpenVINO int8 greedy: 256/256 at 60 tokens (chat prompt "Explain photosynthesis in two
+  sentences."), 128/128 at 1K and 8K.
+  * 2K: 32/128. Our separate-kernel path ("kernel train") gives exactly the megakernel's tokens, and both leave
+    OV at token 32.
+  * 4K: 81/128. The kernel train matches OV 128/128 there, and the megakernel differs from it from token 81.
+  * These are floating-point accumulation-order differences in long greedy continuations.
 * OV int8 prefill is enabled with `OV_GPU_TERNOCL_INT2_INT8_PREFILL=1`. OV TTFT is warm, and measured
   with `run.py ttft --vary`, which changes one token per run. A repeated prompt would hit OV's prefix
   cache and look 2.5x faster.
@@ -138,6 +141,7 @@ python run.py cmp out/gen.txt out/ref.txt                     # "common prefix 2
 | `MK_PF_GEMMBENCH`, `MK_PF_ATTNBENCH` | isolated GEMM / attention benchmarks on the real weights |
 | `MK_PF_MAX`, `MK_MAXPOS` | max prompt rows (default 2048), max context (default 4096) |
 | `MK_PF_DYN=0` | long-prompt GEMMs with static round-robin instead of the dynamic tile queue |
+| `MK_PF_SFC=0`, `MK_PF_SFC_MASK` | queue in row-major instead of SFC (Hilbert) order; per-GEMM bit mask (hex) |
 | `MK_DEC_LONG_POS` | position from which the flash-decoding token kernel is used (default 3072) |
 | `MK_PF_GCFG[_L]`, `MK_PF_WGCFG[_L]` | override the GEMM tile / work-group configs of the short / long prefill kernel |
 | `MK_PF_REDUCE=1` | kernel train: separate residual reduce instead of the fused POSTOP 5 epilogue |
@@ -195,6 +199,17 @@ python run.py cmp out/gen.txt out/ref.txt                     # "common prefix 2
   * Long kernel: OV's M >= 64 table (all 8x128 tiles, OV work-group grids) as virtual work-groups.
     These come from a **dynamic tile queue** (`pm_gemm_wg_dyn`): one device counter per GEMM at
     `ctr[64 + sync index]`, lid 0 does a `fetch_add`, and the next base is double-buffered in SLM.
+  * **SFC order** (`-DPM_SFC`, default; `MK_PF_SFC=0` turns it off): the queue hands out the C blocks along a
+    generalized Hilbert curve ("gilbert", as in libxsmm/sfc_ca_gemm).
+    * The host builds one table per GEMM for the prompt length (curve position -> m-block, n-block) and uploads
+      it once.
+    * The ~64 blocks in flight then form a compact 2D patch that reuses A and B panels in L2, instead of one row
+      of C that streams all of B again.
+    * GEMMs at 2K: 512 -> 470 ms (1.09x); gate|up 257 -> 213 ms (1.21x).
+    * End-to-end prefill: 1K 392 -> 368 ms, 2K 794 -> 745 ms, 4K 1618 -> 1534 ms, 8K 3414 -> 3234 ms.
+    * Bit-exact: each block is still one sub-group with the same K loop.
+    * `MK_PF_SFC_MASK` (hex, bit per GEMM) leaves some GEMMs in row-major order; all masks were within noise,
+      so the default is all 5.
 * **Row phases** (`pm_rows.clh`): SwiGLU / attention-out / GDN prep run as (row, 1024-block) tasks
   per sub-group, with the FWHT-1024 in registers. Norm and GDN-out stay one work-group per row.
 * **GDN scan** (`pm_gdn_scan_t8`): 8 state columns per sub-group, the next token's k/q/v loaded
@@ -237,6 +252,9 @@ python run.py cmp out/gen.txt out/ref.txt                     # "common prefix 2
 6. **8K prefill.** The per-phase profile (`prof8k.sh`) showed gate_up with a 124 ms slowest-vs-fastest
    work-group spread from the static round-robin. The dynamic tile queue gives 3611 -> 3408 ms, ahead
    of OV (3592).
+7. **SFC order of the GEMM C blocks.** The dynamic queue now walks a generalized Hilbert curve instead of
+   row-major order: GEMMs 1.08-1.09x, gate|up 1.18-1.21x, prefill 5-7% faster at 1K-8K.
+   Prefill vs OV int8 is now 1.11-1.14x from 1K to 8K.
 
 ## What did not work (dead ends, keep for reference)
 

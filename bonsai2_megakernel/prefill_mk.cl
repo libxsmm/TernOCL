@@ -325,10 +325,12 @@ PM_ROW_ATTR void pm_swiglu_row(const __global pm_t *P, int M, int t, __local flo
 // GEMM i of the layer (0 GDN w1, 1 wo, 2 gate_up, 3 down, 4 attention w1) with its gcfg / wgcfg fields
 inline void pm_gemm_i(int i, int gcfg, int wgcfg, const __global char *Aq, const __global ushort *SA, u64_t B,
                       u64_t SB, __global float *C, int accumulate, int M, int N, int K,
-                      volatile __global atomic_uint *q, __local int *qs) {
+                      volatile __global atomic_uint *q, __local int *qs, const __global pm_t *P) {
     const int f = gcfg >> (6 * i), cfg = f & 7, map = f >> 3 & 3, w = wgcfg >> (5 * i);
 #ifdef PM_DYN
-    if (map == 3) pm_gemm_wg_dyn(Aq, SA, B, SB, C, accumulate, M, N, K, cfg, 1 << (w & 7), 1 << (w >> 3 & 3), q, qs);
+    if (map == 3)
+        pm_gemm_wg_dyn(Aq, SA, B, SB, C, accumulate, M, N, K, cfg, 1 << (w & 7), 1 << (w >> 3 & 3), q, qs,
+                       (const __global uint *)P->sfc + i * PM_SFC_STRIDE);
 #else
     if (map == 3) pm_gemm_wg(Aq, SA, B, SB, C, accumulate, M, N, K, cfg, 1 << (w & 7), 1 << (w >> 3 & 3));
 #endif
@@ -367,7 +369,7 @@ __kernel void prefill_mk(const __global model_t *Mp, const __global pm_t *P, int
     const int so = 1, sd = 1;
 #endif
 #define GC_(i) ((gcfg >> (6 * (i))) & 7), ((gcfg >> (6 * (i) + 3)) & 3), ((gcfg >> (6 * (i) + 5)) & 1)
-#define PM_Q ctr + 64 + tsk, qs
+#define PM_Q ctr + 64 + tsk, qs, P
     __global char *Aq = (__global char *)P->Aq;
     __global ushort *SA = (__global ushort *)P->SA;
 #ifndef PM_NOROWS

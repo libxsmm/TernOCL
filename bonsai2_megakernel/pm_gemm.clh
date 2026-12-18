@@ -394,7 +394,7 @@ inline void pm_gemm_wg(const __global char *Aq, const __global ushort *SA, u64_t
 // device counter q (zeroed per launch), like hardware dispatch; qs: 2 ints of SLM (double-buffered next base)
 inline void pm_gemm_wg_dyn(const __global char *Aq, const __global ushort *SA, u64_t B, u64_t SB, __global float *C,
                            int accumulate, int M, int N, int K, int cfg, int wgm, int wgn,
-                           volatile __global atomic_uint *q, __local int *qs) {
+                           volatile __global atomic_uint *q, __local int *qs, const __global uint *sfc) {
     const int tm = pm_tm(cfg), tn = pm_tn(cfg), wsz = wgm * wgn, nper = NSG / wsz;
     const int ngx = N / (tn * wgn), nv = ngx * ((M + tm * wgm - 1) / (tm * wgm));
     const int sgi = get_sub_group_id() % wsz, vs = get_sub_group_id() / wsz;
@@ -406,7 +406,14 @@ inline void pm_gemm_wg_dyn(const __global char *Aq, const __global ushort *SA, u
     while (base < nv) {
         if (get_local_id(0) == 0)
             qs[buf ^ 1] = (int)atomic_fetch_add_explicit(q, (uint)nper, memory_order_relaxed, memory_scope_device);
-        const int v = base + vs, m0 = (v / ngx * wgm + sgi / wgn) * tm, n0 = (v % ngx * wgn + sgi % wgn) * tn;
+        const int v = base + vs;
+#ifdef PM_SFC
+        const uint e = v < nv ? sfc[v] : 0;
+        const int vy = e >> 16, vx = e & 0xffff;
+#else
+        const int vy = v / ngx, vx = v % ngx;
+#endif
+        const int m0 = (vy * wgm + sgi / wgn) * tm, n0 = (vx * wgn + sgi % wgn) * tn;
         if (v < nv && m0 < M) pm_tile_cfg(cfg, Aq, SA, b, sb, C, accumulate, M, N, K, m0, n0, 0, K / 128, 0);
         barrier(CLK_LOCAL_MEM_FENCE);
         buf ^= 1;

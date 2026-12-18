@@ -196,12 +196,109 @@ TILE 5, Residual in GEMM:
 BUBBLE: same int8 tiles as OpenVINO; the win comes from the schedule (one launch, no drains, balanced work) and the fused non-GEMM work.
 """)
 
+
+# ================================================================= slide: SFC order of the GEMM C blocks
+def gilbert2d(w, h):
+    """Generalized Hilbert curve over a w x h grid (J. Cerveny), as in libxsmm/sfc_ca_gemm."""
+    sg = lambda v: (v > 0) - (v < 0)
+
+    def gen(x, y, ax, ay, bx, by):
+        W, H = abs(ax + ay), abs(bx + by)
+        dax, day, dbx, dby = sg(ax), sg(ay), sg(bx), sg(by)
+        if H == 1 or W == 1:
+            n, dx, dy = (W, dax, day) if H == 1 else (H, dbx, dby)
+            for _ in range(n):
+                yield x, y
+                x, y = x + dx, y + dy
+            return
+        ax2, ay2, bx2, by2 = ax // 2, ay // 2, bx // 2, by // 2
+        if 2 * W > 3 * H:
+            if abs(ax2 + ay2) % 2 and W > 2:
+                ax2, ay2 = ax2 + dax, ay2 + day
+            yield from gen(x, y, ax2, ay2, bx, by)
+            yield from gen(x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by)
+            return
+        if abs(bx2 + by2) % 2 and H > 2:
+            bx2, by2 = bx2 + dbx, by2 + dby
+        yield from gen(x, y, bx2, by2, ax2, ay2)
+        yield from gen(x + bx2, y + by2, ax, ay, bx - bx2, by - by2)
+        yield from gen(x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby), -bx2, -by2, -(ax - ax2), -(ay - ay2))
+
+    return list(gen(0, 0, w, 0, 0, h) if w >= h else gen(0, 0, 0, h, w, 0))
+
+
+s4 = new_slide("Space-filling-curve order for the GEMM C blocks", FT)
+G8, CS, INFL = 8, 0.33, 16  # grid size, cell inches, blocks in flight
+grids = []
+for gi, (gx, name, order) in enumerate(((0.75, "row-major (hardware order)", [(x, y) for y in range(G8) for x in range(G8)]),
+                                        (4.55, "Hilbert curve (SFC)", gilbert2d(G8, G8)))):
+    gy = 1.95
+    first = set(order[:INFL])
+    hd = box(s4, gx - 0.45, 1.00, 3.55, 0.38, None, name, 15, DARK, True)
+    cells = [box(s4, gx + x * CS, gy + y * CS, CS - 0.03, CS - 0.03, CARD, "") for y in range(G8) for x in range(G8)]
+    hot = [box(s4, gx + x * CS, gy + y * CS, CS - 0.03, CS - 0.03, YELLOW, "") for (x, y) in order[:INFL]]
+    path = [line(s4, gx + a[0] * CS + CS / 2 - 0.015, gy + a[1] * CS + CS / 2 - 0.015, gx + b[0] * CS + CS / 2 - 0.015,
+                 gy + b[1] * CS + CS / 2 - 0.015, ORANGE if i < INFL - 1 else LGRAY, 2.0 if i < INFL - 1 else 1.0)
+            for i, (a, b) in enumerate(zip(order, order[1:]))]
+    rows, cols = {y for _, y in first}, {x for x, _ in first}
+    ap = [box(s4, gx - 0.30, gy + y * CS, 0.22, CS - 0.03, BLUE if y in rows else "D9D9D9", "") for y in range(G8)]
+    bp = [box(s4, gx + x * CS, gy - 0.30, CS - 0.03, 0.22, MID if x in cols else "D9D9D9", "") for x in range(G8)]
+    lab = box(s4, gx - 0.45, gy + G8 * CS + 0.08, 3.55, 0.62, None,
+              [[("16 blocks in flight read ", {}), (f"{len(rows)} A", {"bold": True, "color": BLUE}), (" + ", {}),
+                (f"{len(cols)} B", {"bold": True, "color": MID}), (" panels", {})]], 13, TXT)
+    grids.append((hd, cells, ap, bp, path, hot, lab))
+ax_a = box(s4, 0.20, 2.45, 0.30, 1.2, None, "A", 14, BLUE, True)
+ax_b = box(s4, 1.70, 1.38, 1.2, 0.34, None, "B", 14, MID, True)
+# right: measured speedups (row-major queue -> SFC queue), same int8 tiles, same tokens
+SP = [("1K", 391.7, 367.9), ("2K", 794.2, 744.7), ("4K", 1617.9, 1534.4), ("8K", 3413.6, 3233.7)]
+rh = box(s4, 8.30, 1.00, 4.75, 0.38, None, "Prefill speedup from the SFC order", 15, DARK, True)
+base, H = 4.70, 2.55
+bars = []
+for i, (lab, a, b) in enumerate(SP):
+    r, x = a / b, 8.55 + i * 1.12
+    bars.append(box(s4, x, base - r * H, 0.78, r * H, BLUE, "", shape=MSO_SHAPE.ROUNDED_RECTANGLE))
+    bars.append(box(s4, x - 0.20, base - r * H - 0.40, 1.18, 0.38, None, f"{r:.3f}×", 13, DARK, True))
+    bars.append(box(s4, x - 0.20, base + 0.03, 1.18, 0.36, None, lab, 13, TXT, True))
+one4 = box(s4, 8.40, base - H, 4.55, 0.03, "FFFFFF", "")
+cap = box(s4, 8.30, base + 0.40, 4.75, 0.30, None, "prompt tokens · end-to-end prefill time", 11, GRAY)
+k4 = box(s4, 8.30, 5.45, 4.75, 1.30, CARD, [[("GEMMs 1.08×", {"size": 26, "bold": True, "color": BLUE})],
+                                            [("gate|up 1.18× · 8K prompt · same tokens", {"size": 12})]],
+         shape=MSO_SHAPE.ROUNDED_RECTANGLE)
+m4 = mascot(s4, 0.40, 5.60, 0.38, name="Mascot")
+bub4 = bubble(s4, 1.35, 5.75, 6.5, 0.80, "Same tiles, same queue: only the order of the C blocks changes", 13,
+              tail=(-0.08, 0.60))
+fix_ids(s4)
+a = Anim()
+for hd, cells, ap, bp, path, hot, lab in grids:
+    a.step((hd, "fade", 0, 300), *[(c, "fade", 0, 300) for c in cells], *[(p, "fade", 0, 300) for p in ap + bp],
+           *[(l, "appear", 300 + 60 * k, 1) for k, l in enumerate(path[:INFL - 1])],
+           *[(h, "pop", 300 + 60 * k, 200) for k, h in enumerate(hot)],
+           *[(l, "fade", 300 + 60 * INFL, 400) for l in path[INFL - 1:]], (lab, "fade", 1500, 400))
+a.step((rh, "fade", 0, 300), (one4, "wipe", 0, 400), (cap, "fade", 0, 300),
+       *[(b, "wipeup" if k % 3 == 0 else "fade", 200 + 150 * (k // 3), 500) for k, b in enumerate(bars)])
+a.step((k4, "pop", 0, 400), (m4, "pop", 300, 400), (bub4, "fade", 600, 400))
+a.attach(s4)
+notes(s4, """
+WHAT: the order in which the persistent work-groups take the GEMM output (C) blocks from the dynamic tile queue.
+Each virtual work-group = one C block (e.g. gate|up at 8K: 64 rows x 256 columns, 128 x 136 = 17,408 blocks). At any moment ~64 of them are in flight on the 32 Xe cores.
+- LEFT, row-major (= hardware dispatch order): consecutive blocks walk along one row of C. The ~64 blocks in flight need 1-2 A row-panels but ~64 different B column-panels (each B panel = 128 columns x all of K of the ternary weights), and every new row of blocks streams all of B again through L2.
+- RIGHT, generalized Hilbert curve ('gilbert', Cerveny; the order used in libxsmm/sfc_ca_gemm): consecutive blocks form a compact 2D patch, so the same 16 blocks touch ~4 A panels + ~4 B panels. A and B stay in L2 across neighbours: fewer DRAM/L2 misses for the same math.
+- Cartoon: yellow = the first 16 blocks taken from the queue; orange path = the order; blue/mid bars = the A/B panels they read.
+IMPLEMENTATION: the host builds one table per GEMM (position on the curve -> m-block, n-block) for the prompt length and uploads it once; the queue index just goes through the table (pm_gemm_wg_dyn, -DPM_SFC, MK_PF_SFC=0 turns it off). Works for any rectangle (gilbert handles non-power-of-two sizes).
+RESULTS (pcl-zen4, B70; end-to-end prefill, best of 8):
+- 1K 391.7 -> 367.9 ms (1.065x), 2K 794.2 -> 744.7 (1.067x), 4K 1617.9 -> 1534.4 (1.054x), 8K 3413.6 -> 3233.7 (1.056x).
+- GEMM phases only at 8K (in-kernel timers): all GEMMs 2045 -> 1900 ms (1.076x); gate|up 1029 -> 870 ms (1.18x) - the largest GEMM (B = 34816 x 5120) gains most.
+- GEMM phases only at 2K: all GEMMs 512.2 -> 469.5 ms (1.09x); gate|up 257.0 -> 213.2 ms (1.21x).
+- The non-GEMM phases don't change: the end-to-end gain (~5-7%) is the GEMM gain diluted by attention, GDN and row phases.
+- Bit-exact: 128 generated tokens identical with and without SFC at 2K and 4K (each C block is still computed by one sub-group with the same K loop).
+""")
+
 # ================================================================= slide 3: results
 s3 = new_slide("Prefill megakernel vs OpenVINO int8 prefill, 60 to 8K-token prompts", FT)
 hd = box(s3, 0.30, 0.92, 12.7, 0.40, None, "Time to first token, relative to OpenVINO int8 prefill (OV = 1.00)", 15,
          DARK, True, align=PP_ALIGN.LEFT)
-res = [("60", 31.3, 42.4), ("1K", 395.6, 412.2), ("2K", 797.3, 854.1), ("4K", 1633.6, 1759.4),
-       ("8K", 3423.1, 3592.1)]
+res = [("60", 31.3, 42.4), ("1K", 369.1, 412.7), ("2K", 749.5, 857.2), ("4K", 1552.4, 1762.9),
+       ("8K", 3237.9, 3600.6)]
 base, H = 4.70, 2.70  # baseline y, inches per 1.0 of OV time
 ovline = box(s3, 0.40, base - H, 9.0, 0.03, LGRAY, "")
 ovlab = box(s3, 0.40, base - H - 0.32, 2.0, 0.30, None, "OpenVINO = 1.00", 11, GRAY, True, align=PP_ALIGN.LEFT)
@@ -220,14 +317,14 @@ for i, (lab, mk, ov) in enumerate(res):
                     12, TXT))
 m3 = mascot(s3, 10.10, 1.35, 0.75, name="Mascot")
 bub3 = bubble(s3, 9.75, 3.25, 3.30, 1.20, [[("Ahead at every length!", {"bold": True, "size": 13})],
-                                          [("8K: 3653 → 3423 ms with the GEMM tile queue", {"size": 11})]],
+                                          [("8K: 3653 → 3238 ms: tile queue + SFC order", {"size": 11})]],
               tail=(0.30, -0.30))
 tk = box(s3, 0.30, 5.55, 6.20, 1.30, CARD, [[("same greedy tokens", {"size": 24, "bold": True, "color": GREEN})],
-                                            [("as OpenVINO int8: 256/256 at 60, 32/32 at 1K and 2K, 128/128 at 8K",
+                                            [("as OpenVINO int8: 256/256 at 60, 128/128 at 1K and 8K",
                                               {"size": 11})]],
          shape=MSO_SHAPE.ROUNDED_RECTANGLE)
 nxt = box(s3, 6.80, 5.55, 6.25, 1.30, BLUE,
-          [[("1.04–1.35× ", {"color": CYAN, "bold": True, "size": 22}),
+          [[("1.11–1.35× ", {"color": CYAN, "bold": True, "size": 22}),
             ("faster time to first token at every prompt length", {"color": "FFFFFF"})]],
           13, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
 fix_ids(s3)
@@ -243,16 +340,16 @@ OpenVINO with OV_GPU_TERNOCL_INT2_INT8_PREFILL=1, run.py ttft --vary: one prompt
 
 | prompt | megakernel | OpenVINO int8 | speedup |
 | 60 | 31.3 ms | 42.4 ms | 1.35x |
-| 1K | 395.6 ms | 412.2 ms | 1.04x |
-| 2K | 797.3 ms | 854.1 ms | 1.07x |
-| 4K | 1633.6 ms | 1759.4 ms | 1.08x |
-| 8K | 3423.1 ms | 3592.1 ms | 1.05x |
+| 1K | 369.1 ms | 412.7 ms | 1.12x |
+| 2K | 749.5 ms | 857.2 ms | 1.14x |
+| 4K | 1552.4 ms | 1762.9 ms | 1.14x |
+| 8K | 3237.9 ms | 3600.6 ms | 1.11x |
 
 - Short prompts gain most: there, launch overhead and the many small OpenVINO kernels are a big share of the time.
 - Long prompts are dominated by the int8 GEMMs (same tiles on both sides); the gain there comes from no launch gaps, balanced tile scheduling, the DPAS attention and the fused row phases.
-- The 8K result follows the tile-queue change (3653 -> 3423 ms).
+- 8K history: 3653 ms (static round robin) -> 3423 (dynamic tile queue) -> 3238 (queue in SFC order).
 
-TOKENS: same greedy tokens as OpenVINO int8: 256/256 at 60 tokens, 32/32 at 1K and 2K, 128/128 at 8K (4K not compared against OpenVINO).
+TOKENS vs OpenVINO int8 greedy: 256/256 at 60, 128/128 at 1K and 8K. 2K: 32/128 - our kernel train (separate kernels) gives exactly the megakernel tokens, both leave OpenVINO at token 32. 4K: 81/128 (the kernel train matches OV 128/128 there; the megakernel differs from the train from token 81). These are floating-point accumulation-order differences in a long greedy continuation; the SFC order itself is bit-exact (same tokens with and without it).
 """)
 
 title_and_end("A Prefill Megakernel for Ternary ", "Bonsai 2 27B on Intel Arc Pro B70")

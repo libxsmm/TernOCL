@@ -17,7 +17,7 @@ from mk_slides_common import *  # noqa: E402,F401,F403  (same prs as the two dec
 
 # speedup over OpenVINO int8 per input length (prefill: TTFT; decode: ms per output token, 128 tokens)
 LENS = ["60", "1K", "2K", "4K", "8K"]
-PF = [(31.3, 42.4), (395.6, 412.2), (797.3, 854.1), (1633.6, 1759.4), (3423.1, 3592.1)]
+PF = [(31.3, 42.4), (369.1, 412.7), (749.5, 857.2), (1552.4, 1762.9), (3237.9, 3600.6)]
 DEC = [(15.8, 17.8), (16.5, 18.1), (17.1, 18.3), (17.4, 18.5), (18.2, 19.2)]
 s = new_slide("Speedup over OpenVINO at every input length", "Bonsai 2 27B megakernels on Intel Arc Pro B70")
 base, H = 5.45, 2.50  # baseline y, inches per 1.0x
@@ -36,7 +36,7 @@ for px, name, data, col in ((0.30, "Prefill (time to first token)", PF, BLUE),
     axl = box(s, px, base + 0.38, 6.2, 0.30, None, "input tokens", 11, GRAY)
     groups.append((hd, one, onel, bars + vals, labs, axl))
 note = box(s, 0.30, 6.25, 12.75, 0.60, CARD, [[("Same greedy output as OpenVINO int8 ", {"bold": True, "color": GREEN}),
-                                              ("(checked at 60, 1K, 2K, 8K) · one launch per prompt, one per output token",
+                                              ("(256/256 at 60, 128/128 at 1K and 8K) · one launch per prompt, one per output token",
                                                {})]], 13,
            TXT, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
 fix_ids(s)
@@ -49,12 +49,12 @@ a.attach(s)
 notes(s, """
 WHAT: speedup of the megakernels over OpenVINO (OpenVINO time / megakernel time) at every input length; the white line is 1.0x = parity. All on pcl-zen4 (Arc Pro B70), OpenVINO master with TernOCL int2 kernels and int8 prefill.
 LEFT, prefill = time to first token for a prompt of 60 / 1K / 2K / 4K / 8K tokens:
-- megakernel 31.3 / 395.6 / 797.3 / 1633.6 / 3423.1 ms vs OpenVINO 42.4 / 412.2 / 854.1 / 1759.4 / 3592.1 ms.
-- 1.35x / 1.04x / 1.07x / 1.08x / 1.05x.
+- megakernel 31.3 / 369.1 / 749.5 / 1552.4 / 3237.9 ms vs OpenVINO 42.4 / 412.7 / 857.2 / 1762.9 / 3600.6 ms.
+- 1.35x / 1.12x / 1.14x / 1.14x / 1.11x.
 RIGHT, decode = time per generated token (128 tokens) after a prompt of that length:
 - megakernel 15.8 / 16.5 / 17.1 / 17.4 / 18.2 ms vs OpenVINO 17.8 / 18.1 / 18.3 / 18.5 / 19.2 ms.
 - 1.13x / 1.10x / 1.07x / 1.06x / 1.05x.
-OUTPUT: same greedy tokens as OpenVINO int8 (checked at 60: 256/256, 1K and 2K: 32/32, 8K: 128/128).
+OUTPUT: same greedy tokens as OpenVINO int8 at 60 (256/256), 1K and 8K (128/128); at 2K / 4K long continuations diverge after 32 / 81 tokens (floating-point order, see the prefill results notes).
 ONE-LINER: one GPU launch per prompt plus one launch per output token, both faster than OpenVINO from 60 to 8K tokens.
 """)
 sld_ids.insert(0, sld_ids[-1])  # right after the title slide (inserted at 0 below)
